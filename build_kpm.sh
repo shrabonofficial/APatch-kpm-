@@ -89,10 +89,15 @@ INCLUDE_FLAGS=(
   -I"${KP_DIR}/kernel/linux/tools/arch/arm64/include"
 )
 
-# NOTE: -mgeneral-regs-only was removed because Main.c uses float/Vec3/Quat
-# (k_sinf, slerp_quat, choose_best_target). -ffixed-x18 is kept.
+# FIXED:
+#  - -mgeneral-regs-only removed (Main.c uses float/Vec3/Quat)
+#  - -Wno-unused-parameter added (KernelPatch headers & stub callbacks)
+#  - -Wno-cast-function-type added (KernelPatch fs.h kernel_read/write legacy casts)
+#  - -ffixed-x18 kept (Android ARM64 platform/TLS register)
 CFLAGS=(
   -Wall -Wextra -Werror -std=gnu11 -nostdinc -O2
+  -Wno-unused-parameter
+  -Wno-cast-function-type
   -fno-builtin -fno-pic -fno-PIC -fno-pie
   -fno-stack-protector -fno-asynchronous-unwind-tables
   -fno-unwind-tables -fno-common -ffixed-x18
