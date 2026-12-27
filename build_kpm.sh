@@ -89,11 +89,6 @@ INCLUDE_FLAGS=(
   -I"${KP_DIR}/kernel/linux/tools/arch/arm64/include"
 )
 
-# FIXED:
-#  - -mgeneral-regs-only removed (Main.c uses float/Vec3/Quat)
-#  - -Wno-unused-parameter added (KernelPatch headers & stub callbacks)
-#  - -Wno-cast-function-type added (KernelPatch fs.h kernel_read/write legacy casts)
-#  - -ffixed-x18 kept (Android ARM64 platform/TLS register)
 CFLAGS=(
   -Wall -Wextra -Werror -std=gnu11 -nostdinc -O2
   -Wno-unused-parameter
@@ -131,7 +126,9 @@ echo "=== Undefined Kernel Imports ==="
 UNDEFS="$("$NM" -u "$TARGET" | awk '{print $NF}' | sort -u)"
 echo "$UNDEFS"
 
-ALLOWED_REGEX='^(compat_copy_to_user|compat_strncpy_from_user|compat_sys_call_table|current_uid|has_syscall_wrapper|hook_compat_syscalln|hook_syscalln|kallsyms_lookup_name|kpver|kver|printk|sp_el0_is_current|sp_el0_is_thread_info|task_in_thread_info_offset|thread_info_in_task|thread_size|unhook_compat_syscalln|unhook_syscalln)$'
+# FIXED: added kf_* wrappers (KernelPatch's remapped libc/file helpers)
+# and task_struct_offset to the allowed import list.
+ALLOWED_REGEX='^(compat_copy_to_user|compat_strncpy_from_user|compat_sys_call_table|current_uid|has_syscall_wrapper|hook_compat_syscalln|hook_syscalln|kallsyms_lookup_name|kpver|kver|printk|sp_el0_is_current|sp_el0_is_thread_info|task_in_thread_info_offset|task_struct_offset|thread_info_in_task|thread_size|unhook_compat_syscalln|unhook_syscalln|kf_filp_close|kf_filp_open|kf_kernel_read|kf_memcpy|kf_memset|kf_snprintf|kf_strchr)$'
 for sym in $UNDEFS; do
   if ! echo "$sym" | grep -qE "$ALLOWED_REGEX"; then
     echo "ERROR: Unexpected undefined symbol in main.kpm: $sym"
