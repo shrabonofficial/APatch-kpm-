@@ -31,8 +31,8 @@
 KPM_NAME("aimbot_head_kpm");
 KPM_VERSION("1.0.0");
 KPM_LICENSE("GPL v2");
-KPM_AUTHOR("dump.cs analysis");
-KPM_DESCRIPTION("Free Fire head aimbot: game/libil2cpp detection, base+RVA offsets, kernel target selection and aim quaternion");
+KPM_AUTHOR("shrabonofficial");
+KPM_DESCRIPTION("Free Fire  normal ob56 Armv7a only head aimbot APatch kpm automation");
 
 /* ======================= KERNEL CONFIG ======================= */
 #define CFG_FOV_PIXELS        90.0f
@@ -60,7 +60,7 @@ KPM_DESCRIPTION("Free Fire head aimbot: game/libil2cpp detection, base+RVA offse
 #define KP_FOLL_WRITE          0x01U
 
 #define GAME_COMM_PREFIX       "com.dts.freefir"
-#define GAME_PKG_HINT          "com.dts.freefire"
+#define GAME_PKG_HINT          "com.dts.freefireth"
 
 /* ======================= KERNEL SYMBOLS ======================= */
 static struct task_struct *g_init_task;
