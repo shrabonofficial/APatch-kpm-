@@ -73,8 +73,11 @@ static int (*f_kthread_stop)(struct task_struct *);
 static void (*f_msleep)(unsigned int);
 static u64 (*f_ktime_get_ns)(void);
 
-/* Resolved directly via kallsyms — avoids missing kf_filp_open/kf_kernel_read
- * symbols on KernelPatch builds that don't export the kf_* wrappers. */
+/* Fallback clock sources for kernels that don't export ktime_get_ns */
+static u64 (*f_ktime_get_mono_fast_ns)(void);
+static u64 (*f_sched_clock)(void);
+
+/* Resolved directly via kallsyms — avoids missing kf_* wrappers */
 static struct file *(*f_filp_open)(const char *, int, int);
 static int (*f_kernel_read)(struct file *, void *, unsigned long, loff_t *);
 static int (*f_filp_close)(struct file *, void *);
@@ -768,7 +771,23 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     SYM_RESOLVE(f_wake_up_process, "wake_up_process");
     SYM_RESOLVE(f_kthread_stop, "kthread_stop");
     SYM_RESOLVE(f_msleep, "msleep");
+
+    /* ktime_get_ns may be inlined or not exported on GKI kernels.
+     * Try ktime_get_mono_fast_ns, then sched_clock as fallbacks. */
     SYM_RESOLVE(f_ktime_get_ns, "ktime_get_ns");
+    if (!f_ktime_get_ns) {
+        SYM_RESOLVE(f_ktime_get_mono_fast_ns, "ktime_get_mono_fast_ns");
+        if (f_ktime_get_mono_fast_ns) {
+            f_ktime_get_ns = (u64 (*)(void))f_ktime_get_mono_fast_ns;
+            pr_info("[aimbot_kpm] using ktime_get_mono_fast_ns as fallback\n");
+        } else {
+            SYM_RESOLVE(f_sched_clock, "sched_clock");
+            if (f_sched_clock) {
+                f_ktime_get_ns = (u64 (*)(void))f_sched_clock;
+                pr_info("[aimbot_kpm] using sched_clock as fallback\n");
+            }
+        }
+    }
 
     SYM_RESOLVE(f_filp_open,   "filp_open");
     SYM_RESOLVE(f_kernel_read, "kernel_read");
