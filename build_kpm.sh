@@ -89,11 +89,13 @@ INCLUDE_FLAGS=(
   -I"${KP_DIR}/kernel/linux/tools/arch/arm64/include"
 )
 
+# NOTE: -mgeneral-regs-only was removed because Main.c uses float/Vec3/Quat
+# (k_sinf, slerp_quat, choose_best_target). -ffixed-x18 is kept.
 CFLAGS=(
   -Wall -Wextra -Werror -std=gnu11 -nostdinc -O2
   -fno-builtin -fno-pic -fno-PIC -fno-pie
   -fno-stack-protector -fno-asynchronous-unwind-tables
-  -fno-unwind-tables -fno-common -mgeneral-regs-only -ffixed-x18
+  -fno-unwind-tables -fno-common -ffixed-x18
 )
 
 if [ "$CC_TYPE" = "gcc" ]; then
