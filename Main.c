@@ -32,7 +32,7 @@ KPM_NAME("aimbot_head_kpm");
 KPM_VERSION("1.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
-KPM_DESCRIPTION("Free Fire  normal ob56 Armv7a only head aimbot APatch kpm automation");
+KPM_DESCRIPTION("Free Fire normal ob56 AArch64 head aimbot APatch KPM automation");
 
 /* ======================= KERNEL CONFIG ======================= */
 #define CFG_FOV_PIXELS        90.0f
@@ -72,6 +72,12 @@ static int (*f_wake_up_process)(struct task_struct *);
 static int (*f_kthread_stop)(struct task_struct *);
 static void (*f_msleep)(unsigned int);
 static u64 (*f_ktime_get_ns)(void);
+
+/* Resolved directly via kallsyms — avoids missing kf_filp_open/kf_kernel_read
+ * symbols on KernelPatch builds that don't export the kf_* wrappers. */
+static struct file *(*f_filp_open)(const char *, int, int);
+static int (*f_kernel_read)(struct file *, void *, unsigned long, loff_t *);
+static int (*f_filp_close)(struct file *, void *);
 
 #define SYM_RESOLVE(ptr, name) do { \
     (ptr) = (typeof(ptr))resolve_sym(name); \
@@ -194,11 +200,13 @@ static int read_proc_file(int tgid, const char *suffix, char *buf, int bufsz)
     loff_t pos = 0;
     int n;
 
+    if (!f_filp_open || !f_kernel_read || !f_filp_close) return -1;
+
     snprintf(path, sizeof(path), "/proc/%d/%s", tgid, suffix);
-    fp = filp_open(path, O_RDONLY, 0);
+    fp = f_filp_open(path, O_RDONLY, 0);
     if (IS_ERR(fp)) return -1;
-    n = (int)kernel_read(fp, buf, bufsz - 1, &pos);
-    filp_close(fp, 0);
+    n = (int)f_kernel_read(fp, buf, bufsz - 1, &pos);
+    f_filp_close(fp, 0);
     if (n < 0) return -1;
     buf[n] = '\0';
     return n;
@@ -494,11 +502,6 @@ static int ensure_injected(struct task_struct *tsk)
     if (g_injected) return 1;
     if (!f_vm_mmap || !f_access_process_vm) return 0;
 
-    /* FIX: struct task_struct is opaque under KernelPatch (no `mm` field).
-     * We are called from after_trigger() in the target task context, so
-     * current->mm (if needed) would be current's mm. We simply proceed;
-     * vm_mmap() will fail cleanly if there is no mm. */
-
     unsigned long rx = f_vm_mmap(NULL, 0, KP_PAGE_SIZE,
                                 KP_PROT_READ | KP_PROT_EXEC,
                                 KP_MAP_PRIVATE | KP_MAP_ANONYMOUS, 0);
@@ -604,7 +607,6 @@ static void before_trigger(hook_fargs4_t *a, void *udata)
     if (now - g_last_tick_ns < CFG_TICK_INTERVAL_NS) return;
 
     struct task_struct *tsk = current;
-    /* FIX: use task_struct_offset.mm_offset instead of current->mm */
     if (task_struct_offset.mm_offset < 0 ||
         *(struct mm_struct **)((uintptr_t)tsk + task_struct_offset.mm_offset) == 0)
         return;
@@ -768,9 +770,14 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     SYM_RESOLVE(f_msleep, "msleep");
     SYM_RESOLVE(f_ktime_get_ns, "ktime_get_ns");
 
+    SYM_RESOLVE(f_filp_open,   "filp_open");
+    SYM_RESOLVE(f_kernel_read, "kernel_read");
+    SYM_RESOLVE(f_filp_close,  "filp_close");
+
     if (!g_init_task || !f_access_process_vm || !f_vm_mmap ||
         !f_kthread_create_on_node || !f_wake_up_process || !f_kthread_stop ||
-        !f_msleep || !f_ktime_get_ns) {
+        !f_msleep || !f_ktime_get_ns ||
+        !f_filp_open || !f_kernel_read || !f_filp_close) {
         pr_err("[aimbot_kpm] required kernel symbols missing\n");
         return -EINVAL;
     }
