@@ -73,11 +73,11 @@ static int (*f_kthread_stop)(struct task_struct *);
 static void (*f_msleep)(unsigned int);
 static u64 (*f_ktime_get_ns)(void);
 
-/* Fallback clock sources for kernels that don't export ktime_get_ns */
+/* Fallback clock sources */
 static u64 (*f_ktime_get_mono_fast_ns)(void);
 static u64 (*f_sched_clock)(void);
 
-/* Resolved directly via kallsyms — avoids missing kf_* wrappers */
+/* Direct kallsyms-resolved file I/O (avoids missing kf_* wrappers) */
 static struct file *(*f_filp_open)(const char *, int, int);
 static int (*f_kernel_read)(struct file *, void *, unsigned long, loff_t *);
 static int (*f_filp_close)(struct file *, void *);
@@ -773,7 +773,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     SYM_RESOLVE(f_msleep, "msleep");
 
     /* ktime_get_ns may be inlined or not exported on GKI kernels.
-     * Try ktime_get_mono_fast_ns, then sched_clock as fallbacks. */
+     * Fall back to ktime_get_mono_fast_ns, then sched_clock. */
     SYM_RESOLVE(f_ktime_get_ns, "ktime_get_ns");
     if (!f_ktime_get_ns) {
         SYM_RESOLVE(f_ktime_get_mono_fast_ns, "ktime_get_mono_fast_ns");
@@ -801,10 +801,9 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
         return -EINVAL;
     }
 
-    if (!has_syscall_wrapper) {
-        pr_err("[aimbot_kpm] kernel has no syscall wrapper; PC redirection unsupported\n");
-        return -EINVAL;
-    }
+    /* 4.9.337 has no CONFIG_HAVE_SYSCALL_WRAPPERS, so has_syscall_wrapper
+     * is false. Try hook_syscalln directly; if the hook itself fails we
+     * report the real error. */
     hook_err_t err = hook_syscalln(CFG_TRIGGER_NR, 1, before_trigger, after_trigger, 0);
     if (err) {
         pr_err("[aimbot_kpm] hook_syscalln(%d) failed: %d\n", CFG_TRIGGER_NR, err);
