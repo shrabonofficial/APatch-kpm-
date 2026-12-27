@@ -18,6 +18,17 @@
  *  - I-cache flush is done ONCE by the kernel after writing the payload page
  *    (flush_icache_user_range / dc cvau+ic ivau in EL1), NOT per call here.
  */
+
+/* Freestanding: -nostdinc means <stdint.h> is not available. Define the
+ * integer types here BEFORE including kpm_abi.h, so that its guarded
+ * `#include <stdint.h>` block is skipped. */
+#ifndef _KP_KTYPES_H_
+#define _KP_KTYPES_H_
+typedef unsigned long long u64;
+typedef unsigned int       u32;
+typedef unsigned char      u8;
+#endif
+
 #include "kpm_abi.h"
 
 typedef unsigned short u16;
@@ -232,11 +243,6 @@ typedef struct {
 	void                   *player_type;   /* UnityEngine.Object* of Player type */
 } il2cpp_api_t;
 
-/*
- * Resolve the IL2CPP exports and locate UnityEngine.Object* for
- * COW.GamePlay.Player. All state is written into *api (stack-local).
- * Returns 1 on success, 0 on failure.
- */
 static int init_il2cpp(u64 base, il2cpp_api_t *api)
 {
 	memzero(api, sizeof(*api));
@@ -287,11 +293,9 @@ typedef Vec3 (*f_vec3_vec3)(void *, Vec3);
 typedef Quat (*f_quat_1)(void *);
 typedef void (*f_set_aim)(void *, Quat, int);
 
-/* CHANGED: FN now takes an explicit `base` local instead of a global. */
 #define FN(base, rva, type) ((type)((base) + (rva)))
 
 /* ==================== batched operations ==================== */
-/* CHANGED: takes `api` and `base` explicitly. */
 static void batch_get_camera(kpm_ctx_t *ctx, const il2cpp_api_t *api, u64 base)
 {
 	void *local = FN(base, RVA_CURRENT_LOCAL_PLAYER, f_ptr0)();
@@ -316,10 +320,6 @@ static void batch_get_camera(kpm_ctx_t *ctx, const il2cpp_api_t *api, u64 base)
 	ctx->screen_h = (u32)FN(base, RVA_SCREEN_GET_HEIGHT, f_int0)();
 }
 
-/*
- * CHANGED: takes `api` and `base`. Also adds `if (!local) return 0;`
- * guard so a NULL local player never enters the candidate loop.
- */
 static u32 scan_players(kpm_ctx_t *ctx, const il2cpp_api_t *api, u64 base,
                         u64 local, float min_hp, int use_head_collider)
 {
@@ -368,7 +368,6 @@ static u32 scan_players(kpm_ctx_t *ctx, const il2cpp_api_t *api, u64 base,
 	return count;
 }
 
-/* CHANGED: takes `base`. */
 static void project_candidates(kpm_ctx_t *ctx, u64 base)
 {
 	kpm_candidate_t *out = (kpm_candidate_t *)ctx->results_user;
@@ -381,11 +380,6 @@ static void project_candidates(kpm_ctx_t *ctx, u64 base)
 	}
 }
 
-/*
- * CHANGED: payload_exec is no longer `static` (the naked asm trampoline
- * below calls it via `bl payload_exec`), and it now sets ack_magic at the
- * end (previously payload_entry did).
- */
 __attribute__((noinline))
 void payload_exec(kpm_ctx_t *ctx)
 {
@@ -415,7 +409,6 @@ void payload_exec(kpm_ctx_t *ctx)
 		case OP_SET_AIM_ROTATION: {
 			Quat q = {ctx->aim_quat[0], ctx->aim_quat[1],
 			          ctx->aim_quat[2], ctx->aim_quat[3]};
-			/* CHANGED: b1 (not b0) is the SetAimRotation bool now. */
 			FN(base, RVA_SET_AIM_ROTATION, f_set_aim)(
 				(void *)ctx->a0, q, ctx->b1 != 0);
 			break;
@@ -439,7 +432,6 @@ void payload_exec(kpm_ctx_t *ctx)
 	}
 
 done:
-	/* Publish result: clear req, set ack. Kernel polls ack_magic. */
 	ctx->req_magic = 0;
 	ctx->ack_magic = KPM_ACK_MAGIC;
 }
@@ -449,13 +441,7 @@ done:
  *
  * Entered via kernel pt_regs->pc redirect with x0 = kpm_ctx_t* (user addr).
  * There is NO return address in x30 (this is not a `bl` target), so we must
- * NOT use a normal C prologue/epilogue pair. We:
- *   1. save the game thread's x29/x30 on its stack,
- *   2. save ctx pointer,
- *   3. call payload_exec(ctx),
- *   4. reload ctx, orig_x0, orig_pc,
- *   5. restore the game thread's x29/x30 (sp balanced),
- *   6. jump to orig_pc with x0 = orig_x0.
+ * NOT use a normal C prologue/epilogue pair.
  *
  * Offsets (from kpm_abi.h):
  *   ctx->orig_pc @ 0xa0, ctx->orig_x0 @ 0xa8
@@ -464,14 +450,14 @@ __attribute__((naked, section(".text.entry")))
 void payload_entry(void)
 {
 	__asm__ volatile(
-		"stp x29, x30, [sp, #-16]!\n"  /* save game x29/x30 */
+		"stp x29, x30, [sp, #-16]!\n"
 		"mov x29, sp\n"
-		"str x0, [sp, #-16]!\n"         /* save ctx* */
-		"bl payload_exec\n"             /* payload_exec(ctx) — x0 still ctx */
-		"ldr x0, [sp], #16\n"           /* reload ctx* */
-		"ldr x9, [x0, #0xa8]\n"         /* orig_x0 */
-		"ldr x10, [x0, #0xa0]\n"        /* orig_pc */
-		"ldp x29, x30, [sp], #16\n"     /* restore game x29/x30, sp balanced */
+		"str x0, [sp, #-16]!\n"
+		"bl payload_exec\n"
+		"ldr x0, [sp], #16\n"
+		"ldr x9, [x0, #0xa8]\n"
+		"ldr x10, [x0, #0xa0]\n"
+		"ldp x29, x30, [sp], #16\n"
 		"mov x0, x9\n"
 		"br x10\n"
 	);
