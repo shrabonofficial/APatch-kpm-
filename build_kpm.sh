@@ -126,8 +126,6 @@ echo "=== Undefined Kernel Imports ==="
 UNDEFS="$("$NM" -u "$TARGET" | awk '{print $NF}' | sort -u)"
 echo "$UNDEFS"
 
-# FIXED: added kf_* wrappers (KernelPatch's remapped libc/file helpers)
-# and task_struct_offset to the allowed import list.
 ALLOWED_REGEX='^(compat_copy_to_user|compat_strncpy_from_user|compat_sys_call_table|current_uid|has_syscall_wrapper|hook_compat_syscalln|hook_syscalln|kallsyms_lookup_name|kpver|kver|printk|sp_el0_is_current|sp_el0_is_thread_info|task_in_thread_info_offset|task_struct_offset|thread_info_in_task|thread_size|unhook_compat_syscalln|unhook_syscalln|kf_filp_close|kf_filp_open|kf_kernel_read|kf_memcpy|kf_memset|kf_snprintf|kf_strchr)$'
 for sym in $UNDEFS; do
   if ! echo "$sym" | grep -qE "$ALLOWED_REGEX"; then
@@ -144,7 +142,8 @@ if echo "$RELOCS" | grep -qE "MOVW_UABS|GOT|PREL32"; then
   exit 1
 fi
 
-OUT_ROOT_DIST="${SCRIPT_DIR}/../dist"
+# FIXED: put main.kpm inside repo/dist so the workflow's verify/upload steps find it
+OUT_ROOT_DIST="${SCRIPT_DIR}/dist"
 mkdir -p "$OUT_ROOT_DIST"
 cp -f "$TARGET" "${OUT_ROOT_DIST}/main.kpm"
 
