@@ -1,0 +1,103 @@
+name: Build KPM
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AArch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu
+
+      - name: Fetch KernelPatch headers
+        run: |
+          git clone --depth=1 https://github.com/bmax121/KernelPatch.git /tmp/KernelPatch
+          echo "KP_DIR=/tmp/KernelPatch" >> $GITHUB_ENV
+          ls -l /tmp/KernelPatch/kpms/demo-hello/hello.lds
+
+      - name: Build EL0 payload
+        run: |
+          set -euo pipefail
+          aarch64-linux-gnu-gcc -O2 -fPIC -fno-stack-protector -nostdinc \
+              -fno-builtin -mgeneral-regs-only -ffixed-x18 \
+              -I. -c payload.c -o payload.o
+          aarch64-linux-gnu-ld -T payload.lds payload.o -o payload.elf
+
+          echo "=== Relocations in payload.elf ==="
+          RELOCS="$(aarch64-linux-gnu-readelf -r payload.elf | grep -E 'R_AARCH64_' || true)"
+          echo "$RELOCS"
+          if [ -n "$RELOCS" ]; then
+            echo "ERROR: payload.elf contains AArch64 relocations (must be PIC):"
+            echo "$RELOCS"
+            exit 1
+          fi
+
+          aarch64-linux-gnu-objcopy -O binary payload.elf payload.bin
+
+          SIZE=$(stat -c%s payload.bin)
+          echo "payload.bin size = $SIZE bytes"
+          if [ "$SIZE" -gt 4096 ]; then
+            echo "ERROR: payload.bin ($SIZE) exceeds one page (4096)"
+            exit 1
+          fi
+
+          strings payload.bin | grep -q "COW.GamePlay" \
+            || { echo "ERROR: payload strings missing"; exit 1; }
+
+      - name: Generate payload_bin.h
+        run: |
+          set -euo pipefail
+          {
+            echo "/* Auto-generated from payload.bin (ARM64 PIC IL2CPP executor). */"
+            echo "#ifndef PAYLOAD_BIN_H"
+            echo "#define PAYLOAD_BIN_H"
+            echo "static const unsigned char payload_code[] = {"
+            xxd -i < payload.bin
+            echo "};"
+            echo "static const unsigned int payload_code_len = $(stat -c%s payload.bin);"
+            echo "#endif"
+          } > payload_bin.h
+          grep -q "payload_code" payload_bin.h
+          grep -q "payload_code_len" payload_bin.h
+
+      - name: Build main.kpm
+        run: |
+          set -euo pipefail
+          chmod +x ./build_kpm.sh
+          KP_DIR="$KP_DIR" TARGET_COMPILE="aarch64-linux-gnu-" ./build_kpm.sh
+
+      - name: Verify main.kpm
+        run: |
+          set -euo pipefail
+          ls -lh dist/main.kpm
+          echo "=== ELF header ==="
+          aarch64-linux-gnu-readelf -h dist/main.kpm | grep -E "Type:|Machine:" || true
+          echo "=== Undefined imports ==="
+          aarch64-linux-gnu-nm -u dist/main.kpm | awk '{print $NF}' | sort -u
+          echo "=== payload embedded? ==="
+          strings dist/main.kpm | grep -E "il2cpp_domain_get|/proc/self/maps|COW.GamePlay" \
+            || { echo "ERROR: payload strings not found in main.kpm"; exit 1; }
+
+      - name: Upload main.kpm
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-kpm
+          path: dist/main.kpm
+
+      - name: Upload payload_bin.h
+        uses: actions/upload-artifact@v4
+        with:
+          name: payload-bin-h
+          path: payload_bin.h
