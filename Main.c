@@ -494,8 +494,10 @@ static int ensure_injected(struct task_struct *tsk)
     if (g_injected) return 1;
     if (!f_vm_mmap || !f_access_process_vm) return 0;
 
-    /* FIX: check current->mm instead of tsk->mm (incomplete struct task_struct) */
-    if (!current->mm) return 0;
+    /* FIX: struct task_struct is opaque under KernelPatch (no `mm` field).
+     * We are called from after_trigger() in the target task context, so
+     * current->mm (if needed) would be current's mm. We simply proceed;
+     * vm_mmap() will fail cleanly if there is no mm. */
 
     unsigned long rx = f_vm_mmap(NULL, 0, KP_PAGE_SIZE,
                                 KP_PROT_READ | KP_PROT_EXEC,
@@ -593,7 +595,7 @@ static void consume_step(u32 step)
 /* ======================= TRIGGER ======================= */
 static void before_trigger(hook_fargs4_t *a, void *udata)
 {
-    (void)udata; /* FIX: unused parameter */
+    (void)udata;
     a->local.data0 = 0;
     if (!g_ready || !g_enabled || g_busy) return;
     if (!f_ktime_get_ns) return;
@@ -602,7 +604,11 @@ static void before_trigger(hook_fargs4_t *a, void *udata)
     if (now - g_last_tick_ns < CFG_TICK_INTERVAL_NS) return;
 
     struct task_struct *tsk = current;
-    if (!current->mm) return; /* FIX: was tsk->mm */
+    /* FIX: use task_struct_offset.mm_offset instead of current->mm */
+    if (task_struct_offset.mm_offset < 0 ||
+        *(struct mm_struct **)((uintptr_t)tsk + task_struct_offset.mm_offset) == 0)
+        return;
+
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
     int pid  = *(int *)((uintptr_t)tsk + task_struct_offset.pid_offset);
     if (tgid != g_game_tgid || pid != g_game_tgid) return;
@@ -613,7 +619,7 @@ static void before_trigger(hook_fargs4_t *a, void *udata)
 
 static void after_trigger(hook_fargs4_t *a, void *udata)
 {
-    (void)udata; /* FIX: unused parameter */
+    (void)udata;
     if (a->local.data0 != 1) return;
     struct pt_regs *regs = (struct pt_regs *)a->arg0;
     if (!regs || is_bad_address(regs)) return;
@@ -657,7 +663,7 @@ out:
 /* ======================= WATCHDOG ======================= */
 static int game_watchdog(void *data)
 {
-    (void)data; /* FIX: unused parameter */
+    (void)data;
     int last_tgid = 0;
     while (!g_stop) {
         int tgid = find_game_task();
@@ -746,8 +752,8 @@ static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 
 static long aimbot_init(const char *args, const char *event, void *__user reserved)
 {
-    (void)event;    /* FIX: unused parameter */
-    (void)reserved; /* FIX: unused parameter */
+    (void)event;
+    (void)reserved;
 
     pr_info("[aimbot_kpm] init: %s\n", args ? args : "(no args)");
     if (args && k_strcontains(args, "fov=", 1024)) aimbot_ctl0(args, 0, 0);
@@ -793,7 +799,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
 
 static long aimbot_exit(void *__user reserved)
 {
-    (void)reserved; /* FIX: unused parameter */
+    (void)reserved;
     g_stop = 1;
     g_ready = 0;
     if (g_hook_installed) {
