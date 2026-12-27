@@ -1,42 +1,6 @@
 /*
  * main.c - APatch / KernelPatch Kernel Module (KPM) for Garena Free Fire
- *          "Aimbot Target Head" — kernel-level detection, offset application,
- *          target selection and aim calculation.
- *
- * WHAT THIS KPM DOES (all decisions in ring 0):
- *   1. WATCHDOG (kernel thread): waits until the game process
- *      (com.dts.freefireth / com.dts.freefiremax) is running. If the game is
- *      closed, it keeps waiting and re-checks every 1 second.
- *   2. LIBRARY DETECTION (kernel): reads /proc/<pid>/maps with filp_open() +
- *      kernel_read(), finds libil2cpp.so and extracts its ELF load base.
- *   3. OFFSET APPLICATION (kernel): every dump.cs RVA is applied as
- *      runtime_address = libil2cpp_base + RVA (see kpm_abi.h).
- *      Dump.cs VA = RVA + 0xab641000 (only valid for the dumped process).
- *   4. INJECTION (kernel): allocates 3 anonymous pages inside the game
- *      process with vm_mmap(), writes the position-independent ARM64
- *      executor (payload_bin.h) into an RX page with access_process_vm().
- *   5. AIMBOT DECISION (kernel): on the game's own main thread (via a
- *      clock_gettime syscall after-hook + PC redirection), the kernel:
- *        - runs batched IL2CPP reads through the executor,
- *        - filters dead / teammate / invisible / out-of-range enemies,
- *        - reads head world position (HeadCollider.bounds.center or
- *          HeadBoneTransform.position),
- *        - projects heads to screen, applies FOV and distance scoring,
- *        - computes Quaternion.LookRotation(direction) and slerp in pure
- *          kernel C (no libm needed),
- *        - commands SetAimRotation(local, quaternion, true).
- *
- * HONEST TECHNICAL BOUNDARY:
- *   Ring 0 cannot directly invoke IL2CPP/Unity managed functions (they run
- *   in user mode on the game's own thread with a managed TLS/IL2CPP domain).
- *   Therefore the KPM owns ALL detection and ALL aimbot logic, and uses a
- *   tiny KPM-injected ring-3 executor (payload.c -> payload.bin) only as the
- *   "hands" to call libil2cpp_base + RVA on the game's main thread.
- *   No Frida, no userspace daemon, no external injector is required.
- *
- * BUILD: see Makefile / README_BN.md.
- * LOAD (APatch):  kp -c /data/local/tmp/aimbot_head.kpm
- * CONTROL:        kp -c "aimbot_head_kpm on"  (ctl0 commands below)
+ *          "Aimbot Target Head"
  */
 
 #include <compiler.h>
@@ -56,7 +20,7 @@
 #include <linux/string.h>
 #include <asm/current.h>
 #include <asm/ptrace.h>
-#include <asm/barrier.h>          /* NEW: for dsb ish / isb in k_flush_icache_range */
+#include <asm/barrier.h>
 #include <uapi/asm-generic/unistd.h>
 #include <uapi/asm-generic/errno.h>
 
@@ -70,21 +34,21 @@ KPM_LICENSE("GPL v2");
 KPM_AUTHOR("dump.cs analysis");
 KPM_DESCRIPTION("Free Fire head aimbot: game/libil2cpp detection, base+RVA offsets, kernel target selection and aim quaternion");
 
-/* ======================= KERNEL CONFIG (change here) ======================= */
-#define CFG_FOV_PIXELS        90.0f    /* max px from screen center; 0 = unlimited */
-#define CFG_MAX_DISTANCE     120.0f    /* meters */
+/* ======================= KERNEL CONFIG ======================= */
+#define CFG_FOV_PIXELS        90.0f
+#define CFG_MAX_DISTANCE     120.0f
 #define CFG_MIN_DIST           0.1f
 #define CFG_MIN_HP             1
-#define CFG_SMOOTH             1.0f    /* 1.0 = snap, 0.15~0.4 = smooth */
-#define CFG_HEAD_Y_OFFSET      0.0f    /* meters, +up / -down */
-#define CFG_USE_HEAD_COLLIDER  1       /* 1 = HeadCollider.bounds.center, 0 = HeadBoneTransform */
-#define CFG_SKIP_TEAMMATES     1       /* enforced by payload IL2CPP filter */
-#define CFG_SKIP_DEAD          1       /* enforced by payload IL2CPP filter */
-#define CFG_SKIP_INVISIBLE     1       /* enforced by payload IL2CPP filter */
-#define CFG_PREFER_CROSSHAIR   1       /* 1 = closest to crosshair, 0 = closest in world */
-#define CFG_TICK_INTERVAL_NS   4000000ULL /* 4ms => max 250 aim cycles/sec */
+#define CFG_SMOOTH             1.0f
+#define CFG_HEAD_Y_OFFSET      0.0f
+#define CFG_USE_HEAD_COLLIDER  1
+#define CFG_SKIP_TEAMMATES     1
+#define CFG_SKIP_DEAD          1
+#define CFG_SKIP_INVISIBLE     1
+#define CFG_PREFER_CROSSHAIR   1
+#define CFG_TICK_INTERVAL_NS   4000000ULL
 #define CFG_WATCH_INTERVAL_MS  1000U
-#define CFG_TRIGGER_NR         __NR_clock_gettime /* arm64 generic = 242 */
+#define CFG_TRIGGER_NR         __NR_clock_gettime
 
 #define KP_PAGE_SIZE           4096UL
 #define KP_PROT_READ           0x1UL
@@ -95,7 +59,7 @@ KPM_DESCRIPTION("Free Fire head aimbot: game/libil2cpp detection, base+RVA offse
 #define KP_FOLL_FORCE          0x10U
 #define KP_FOLL_WRITE          0x01U
 
-#define GAME_COMM_PREFIX       "com.dts.freefir" /* comm[16] truncates both FF and FF MAX */
+#define GAME_COMM_PREFIX       "com.dts.freefir"
 #define GAME_PKG_HINT          "com.dts.freefire"
 
 /* ======================= KERNEL SYMBOLS ======================= */
@@ -120,33 +84,33 @@ static volatile int g_enabled = 1;
 static volatile int g_busy;
 static volatile int g_injected;
 static volatile int g_hook_installed;
-static volatile int g_ready;       /* game + libil2cpp + payload ready */
-static volatile int g_awaiting;    /* an op was dispatched and its ACK not consumed */
+static volatile int g_ready;
+static volatile int g_awaiting;
 
 static int g_game_tgid;
-static u64 g_lib_base;             /* libil2cpp.so ELF load base; ALL RVAs add to this */
+static u64 g_lib_base;
 static u64 g_last_tick_ns;
-static u64 g_payload_addr;         /* user RX page: payload_entry() */
-static u64 g_ctx_addr;             /* user RW page: kpm_ctx_t */
-static u64 g_results_addr;         /* user RW page: kpm_candidate_t[KPM_MAX_CANDIDATES] */
-static u32 g_step;                 /* 0=none, 1..4 = last dispatched op stage */
+static u64 g_payload_addr;
+static u64 g_ctx_addr;
+static u64 g_results_addr;
+static u32 g_step;
 static struct task_struct *g_watch_task;
 
-static kpm_ctx_t g_state;          /* cached kernel copy of camera/aim state */
+static kpm_ctx_t g_state;
 static kpm_candidate_t g_cands[KPM_MAX_CANDIDATES];
 static u32 g_cand_count;
 static float g_final_quat[4];
 static u64 g_best_player;
 static float g_best_head[3];
 
-/* ======================= CONFIG (ctl0 adjustable) ======================= */
+/* ======================= CONFIG ======================= */
 static float cfg_fov = CFG_FOV_PIXELS;
 static float cfg_max_dist = CFG_MAX_DISTANCE;
 static float cfg_smooth = CFG_SMOOTH;
 static float cfg_head_y = CFG_HEAD_Y_OFFSET;
 static int   cfg_use_head_collider = CFG_USE_HEAD_COLLIDER;
 
-/* ======================= SMALL HELPERS ======================= */
+/* ======================= HELPERS ======================= */
 static int k_streq(const char *a, const char *b)
 {
     while (*a && *b) { if (*a != *b) return 0; a++; b++; }
@@ -211,7 +175,6 @@ static char *find_nl(char *s, char *end)
     return s < end ? s : 0;
 }
 
-/* Resolve a kernel symbol, also trying CFI jump-table and arm64 prefixes. */
 static unsigned long resolve_sym(const char *name)
 {
     unsigned long a = kallsyms_lookup_name(name);
@@ -224,7 +187,6 @@ static unsigned long resolve_sym(const char *name)
     return kallsyms_lookup_name(buf);
 }
 
-/* Kernel file read: /proc/<pid>/maps or /proc/<pid>/cmdline */
 static int read_proc_file(int tgid, const char *suffix, char *buf, int bufsz)
 {
     char path[64];
@@ -242,7 +204,7 @@ static int read_proc_file(int tgid, const char *suffix, char *buf, int bufsz)
     return n;
 }
 
-/* ======================= 1. GAME PROCESS DETECTION ======================= */
+/* ======================= PROCESS DETECTION ======================= */
 static int verify_game_cmdline(int tgid)
 {
     char cmd[512];
@@ -265,7 +227,6 @@ static int find_game_task(void)
         if (!p || is_bad_address(p)) return 0;
         if (++steps > 8192) return 0;
 
-        /* must be a user-space thread group leader with mm */
         if (*(struct mm_struct **)((uintptr_t)p + o->mm_offset) == 0) continue;
         int tgid = *(int *)((uintptr_t)p + o->tgid_offset);
         int pid  = *(int *)((uintptr_t)p + o->pid_offset);
@@ -279,7 +240,7 @@ static int find_game_task(void)
     return 0;
 }
 
-/* ======================= 2. libil2cpp.so DETECTION ======================= */
+/* ======================= LIB BASE ======================= */
 static u64 find_libil2cpp_base(int tgid)
 {
     static char buf[131072];
@@ -293,17 +254,15 @@ static u64 find_libil2cpp_base(int tgid)
         char *line_end = nl ? nl : end;
         *line_end = '\0';
 
-        /* format: start-end perms offset dev inode [pathname] */
         char *dash = (char *)strchr(cur, '-');
         char *sp = (char *)strchr(cur, ' ');
         if (dash && sp && dash > cur && dash < sp) {
-            char *p = sp + 1;      /* perms */
+            char *p = sp + 1;
             while (*p == ' ') p++;
-            while (*p && *p != ' ') p++; /* skip perms */
+            while (*p && *p != ' ') p++;
             while (*p == ' ') p++;
-            u64 file_off = parse_hex(p); /* offset */
+            u64 file_off = parse_hex(p);
 
-            /* skip dev and inode; remainder is pathname */
             char *path = p;
             for (int i = 0; i < 3 && *path; i++) {
                 while (*path && *path != ' ') path++;
@@ -311,7 +270,7 @@ static u64 find_libil2cpp_base(int tgid)
             }
             if (k_strcontains(path, "libil2cpp.so", (int)(line_end - path))) {
                 u64 start = parse_hex(cur);
-                if (file_off == 0) return start; /* exact ELF load bias */
+                if (file_off == 0) return start;
                 if (!first_found) first_found = start;
             }
         }
@@ -321,13 +280,13 @@ static u64 find_libil2cpp_base(int tgid)
     return first_found;
 }
 
-/* ======================= 3. KERNEL MATH (no libm in kernel) ======================= */
+/* ======================= MATH ======================= */
 static float k_sqrtf(float x)
 {
     if (x <= 0.0f) return 0.0f;
     union { float f; u32 u; } v;
     v.f = x;
-    v.u = (v.u >> 1) + 0x1fc00000u; /* IEEE exponent half + bias adjust */
+    v.u = (v.u >> 1) + 0x1fc00000u;
     float y = v.f;
     y = 0.5f * (y + x / y);
     y = 0.5f * (y + x / y);
@@ -337,7 +296,6 @@ static float k_sqrtf(float x)
 
 static float k_sinf(float x)
 {
-    /* x in [-pi, pi] */
     if (x < -3.14159265f || x > 3.14159265f) return 0.0f;
     if (x > 1.5707963f)  x = 3.14159265f - x;
     if (x < -1.5707963f) x = -3.14159265f - x;
@@ -351,7 +309,7 @@ static float k_atanf(float x)
     if (x > 1.0f) return 1.5707963f - k_atanf(1.0f / x);
     int n = 0;
     while (x > 0.05f && n < 8) {
-        x = x / (1.0f + k_sqrtf(1.0f + x * x)); /* atan(x) = 2*atan(x/(1+sqrt(1+x^2))) */
+        x = x / (1.0f + k_sqrtf(1.0f + x * x));
         n++;
     }
     float x2 = x * x;
@@ -370,8 +328,7 @@ static float k_acosf(float d)
 
 static float v_len(float x, float y, float z)
 {
-    float s = x * x + y * y + z * z;
-    return k_sqrtf(s);
+    return k_sqrtf(x * x + y * y + z * z);
 }
 
 static float q_len(const float q[4])
@@ -379,14 +336,12 @@ static float q_len(const float q[4])
     return k_sqrtf(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
 }
 
-/* Unity Quaternion.LookRotation(Vector3 forward), up = (0,1,0) */
 static void unity_look_rotation(float fx, float fy, float fz, float q[4])
 {
     float fl = v_len(fx, fy, fz);
     if (fl < 1e-6f) { q[0] = 0; q[1] = 0; q[2] = 0; q[3] = 1; return; }
     fx /= fl; fy /= fl; fz /= fl;
 
-    /* xAxis = normalize(cross(up=(0,1,0), forward)) = (fz, 0, -fx) */
     float rx = fz, ry = 0.0f, rz = -fx;
     float rl = v_len(rx, ry, rz);
     if (rl < 1e-6f) {
@@ -399,12 +354,10 @@ static void unity_look_rotation(float fx, float fy, float fz, float q[4])
     }
     rx /= rl; ry /= rl; rz /= rl;
 
-    /* yAxis = cross(forward, right) */
     float ux = fy * rz - fz * ry;
     float uy = fz * rx - fx * rz;
     float uz = fx * ry - fy * rx;
 
-    /* rotation matrix columns: [right, up, forward] */
     float m00 = rx, m01 = ux, m02 = fx;
     float m10 = ry, m11 = uy, m12 = fy;
     float m20 = rz, m21 = uz, m22 = fz;
@@ -464,7 +417,7 @@ static void slerp_quat(const float a[4], const float b[4], float t, float out[4]
     if (l > 1e-6f) { out[0] /= l; out[1] /= l; out[2] /= l; out[3] /= l; }
 }
 
-/* ======================= 4. KERNEL AIMBOT DECISION ======================= */
+/* ======================= TARGET SELECTION ======================= */
 static int choose_best_target(float final_q[4])
 {
     float cx = (float)g_state.screen_w * 0.5f;
@@ -474,7 +427,7 @@ static int choose_best_target(float final_q[4])
 
     for (u32 i = 0; i < g_cand_count && i < KPM_MAX_CANDIDATES; i++) {
         kpm_candidate_t *c = &g_cands[i];
-        if (!c->player || c->sz <= 0.0f) continue; /* behind camera */
+        if (!c->player || c->sz <= 0.0f) continue;
         if (c->hp < CFG_MIN_HP) continue;
 
         float dx = c->sx - cx, dy = c->sy - cy;
@@ -499,7 +452,6 @@ static int choose_best_target(float final_q[4])
     }
     if (best < 0) return 0;
 
-    /* aim origin (get_AimStartPostion) -> head world position */
     float ox = g_state.aim_origin[0], oy = g_state.aim_origin[1], oz = g_state.aim_origin[2];
     if (v_len(ox, oy, oz) < 1e-4f) {
         ox = g_state.cam_pos[0]; oy = g_state.cam_pos[1]; oz = g_state.cam_pos[2];
@@ -518,18 +470,13 @@ static int choose_best_target(float final_q[4])
     return 1;
 }
 
-/* ======================= 5. USER PAYLOAD INJECTION ======================= */
+/* ======================= INJECTION ======================= */
 static int vm_rw(struct task_struct *tsk, unsigned long addr, void *buf, int len, int write)
 {
     unsigned int flags = KP_FOLL_FORCE | (write ? KP_FOLL_WRITE : 0U);
     return f_access_process_vm(tsk, addr, buf, len, flags);
 }
 
-/*
- * Flush I-cache for [start, end) on ARM64 from EL1.
- * Called ONCE after writing the payload page so the freshly written code is
- * fetched by the CPU instead of stale cache lines.
- */
 static void k_flush_icache_range(u64 start, u64 end)
 {
     u64 a;
@@ -546,7 +493,9 @@ static int ensure_injected(struct task_struct *tsk)
 {
     if (g_injected) return 1;
     if (!f_vm_mmap || !f_access_process_vm) return 0;
-    if (current->mm != tsk->mm) return 0; /* must run in game thread context */
+
+    /* FIX: check current->mm instead of tsk->mm (incomplete struct task_struct) */
+    if (!current->mm) return 0;
 
     unsigned long rx = f_vm_mmap(NULL, 0, KP_PAGE_SIZE,
                                 KP_PROT_READ | KP_PROT_EXEC,
@@ -558,14 +507,12 @@ static int ensure_injected(struct task_struct *tsk)
                                 KP_MAP_PRIVATE | KP_MAP_ANONYMOUS, 0);
     if (IS_ERR_VALUE(rw) || !rw) return 0;
 
-    /* Write ARM64 PIC executor into the RX page (FOLL_FORCE allows writing) */
     if (vm_rw(tsk, rx, (void *)payload_code, (int)payload_code_len, 1) !=
         (int)payload_code_len) {
         pr_warn("[aimbot_kpm] payload write failed\n");
         return 0;
     }
 
-    /* NEW: flush I-cache once for the payload range (EL0 must not do this) */
     k_flush_icache_range(rx, rx + payload_code_len);
 
     kpm_ctx_t zero_ctx;
@@ -585,26 +532,24 @@ static int ensure_injected(struct task_struct *tsk)
     return 1;
 }
 
-/* Write next operation into user ctx and redirect this thread's user PC */
 static void dispatch_op(struct pt_regs *regs, struct task_struct *tsk, u32 op)
 {
     kpm_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.op = op;
-    ctx.base = g_lib_base;             /* base + RVA applied by payload */
+    ctx.base = g_lib_base;
     ctx.results_user = g_results_addr;
     ctx.a0 = g_state.local_player;
-    ctx.b0 = (u8)cfg_use_head_collider; /* head source selector */
-    ctx.b1 = 0;                         /* NEW: SetAimRotation bool */
+    ctx.b0 = (u8)cfg_use_head_collider;
+    ctx.b1 = 0;
     ctx.f0 = (float)CFG_MIN_HP;
     memcpy(ctx.aim_quat, g_final_quat, sizeof(g_final_quat));
-    ctx.orig_pc = regs->pc;            /* user PC right after svc #0 */
-    ctx.orig_x0 = regs->regs[0];       /* original syscall result to restore */
+    ctx.orig_pc = regs->pc;
+    ctx.orig_x0 = regs->regs[0];
     ctx.req_magic = KPM_REQ_MAGIC;
 
     if (vm_rw(tsk, g_ctx_addr, &ctx, sizeof(ctx), 1) != (int)sizeof(ctx)) return;
 
-    /* redirect syscall return into our EL0 executor (x0 = kpm_ctx_t*) */
     regs->pc = g_payload_addr;
     regs->regs[0] = g_ctx_addr;
 }
@@ -621,7 +566,7 @@ static void consume_step(u32 step)
     if (ctx.ack_magic != KPM_ACK_MAGIC) return;
 
     switch (step) {
-    case 1: /* OP_BATCH_GET_CAMERA done */
+    case 1:
         g_state.local_player = ctx.local_player;
         g_state.camera = ctx.camera;
         g_state.screen_w = ctx.screen_w;
@@ -630,13 +575,13 @@ static void consume_step(u32 step)
         memcpy(g_state.aim_origin, ctx.aim_origin, sizeof(ctx.aim_origin));
         memcpy(g_state.cur_aim_quat, ctx.cur_aim_quat, sizeof(ctx.cur_aim_quat));
         break;
-    case 2: /* OP_SCAN_PLAYERS done */
+    case 2:
         g_cand_count = ctx.candidate_count;
         if (g_cand_count > KPM_MAX_CANDIDATES) g_cand_count = KPM_MAX_CANDIDATES;
         if (g_cand_count)
             vm_rw(current, g_results_addr, g_cands, (int)(g_cand_count * sizeof(kpm_candidate_t)), 0);
         break;
-    case 3: /* OP_PROJECT_CANDIDATES done */
+    case 3:
         if (g_cand_count)
             vm_rw(current, g_results_addr, g_cands, (int)(g_cand_count * sizeof(kpm_candidate_t)), 0);
         break;
@@ -645,9 +590,10 @@ static void consume_step(u32 step)
     }
 }
 
-/* ======================= 6. SYSCALL TRIGGER (game main thread) ======================= */
+/* ======================= TRIGGER ======================= */
 static void before_trigger(hook_fargs4_t *a, void *udata)
 {
+    (void)udata; /* FIX: unused parameter */
     a->local.data0 = 0;
     if (!g_ready || !g_enabled || g_busy) return;
     if (!f_ktime_get_ns) return;
@@ -656,19 +602,20 @@ static void before_trigger(hook_fargs4_t *a, void *udata)
     if (now - g_last_tick_ns < CFG_TICK_INTERVAL_NS) return;
 
     struct task_struct *tsk = current;
-    if (!tsk->mm) return;
+    if (!current->mm) return; /* FIX: was tsk->mm */
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
     int pid  = *(int *)((uintptr_t)tsk + task_struct_offset.pid_offset);
-    if (tgid != g_game_tgid || pid != g_game_tgid) return; /* Unity main thread only */
+    if (tgid != g_game_tgid || pid != g_game_tgid) return;
 
     g_last_tick_ns = now;
-    a->local.data0 = 1; /* do the aimbot tick in after_trigger */
+    a->local.data0 = 1;
 }
 
 static void after_trigger(hook_fargs4_t *a, void *udata)
 {
+    (void)udata; /* FIX: unused parameter */
     if (a->local.data0 != 1) return;
-    struct pt_regs *regs = (struct pt_regs *)a->arg0; /* __arm64_sys_* takes pt_regs* */
+    struct pt_regs *regs = (struct pt_regs *)a->arg0;
     if (!regs || is_bad_address(regs)) return;
     struct task_struct *tsk = current;
 
@@ -677,7 +624,6 @@ static void after_trigger(hook_fargs4_t *a, void *udata)
 
     if (!ensure_injected(tsk)) goto out;
 
-    /* Consume ACK of the PREVIOUS dispatched op, then dispatch the NEXT op. */
     if (g_awaiting) {
         consume_step(g_step);
         g_awaiting = 0;
@@ -708,9 +654,10 @@ out:
     g_busy = 0;
 }
 
-/* ======================= 7. WATCHDOG KTHREAD ======================= */
+/* ======================= WATCHDOG ======================= */
 static int game_watchdog(void *data)
 {
+    (void)data; /* FIX: unused parameter */
     int last_tgid = 0;
     while (!g_stop) {
         int tgid = find_game_task();
@@ -746,9 +693,7 @@ static int game_watchdog(void *data)
             g_step = 0;
             g_awaiting = 0;
             memset(&g_state, 0, sizeof(g_state));
-            /* kernel applies base + RVA for every dump.cs offset */
-            pr_info("[aimbot_kpm] libil2cpp.so base=%llx"
-                    " | CurrentLocalPlayer=%llx UpdateAiming=%llx SetAimRotation=%llx\n",
+            pr_info("[aimbot_kpm] libil2cpp.so base=%llx | CurrentLocalPlayer=%llx UpdateAiming=%llx SetAimRotation=%llx\n",
                     (u64)base,
                     (u64)(base + RVA_CURRENT_LOCAL_PLAYER),
                     (u64)(base + RVA_UPDATE_AIMING),
@@ -760,7 +705,7 @@ static int game_watchdog(void *data)
     return 0;
 }
 
-/* ======================= 8. KPM ENTRY / CONTROL / EXIT ======================= */
+/* ======================= CTL0 / INIT / EXIT ======================= */
 static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 {
     if (!args) return 0;
@@ -801,10 +746,12 @@ static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 
 static long aimbot_init(const char *args, const char *event, void *__user reserved)
 {
+    (void)event;    /* FIX: unused parameter */
+    (void)reserved; /* FIX: unused parameter */
+
     pr_info("[aimbot_kpm] init: %s\n", args ? args : "(no args)");
     if (args && k_strcontains(args, "fov=", 1024)) aimbot_ctl0(args, 0, 0);
 
-    /* task_struct_offset is exported by KernelPatch; init_task from kallsyms */
     g_init_task = (struct task_struct *)resolve_sym("init_task");
     if (!g_init_task) g_init_task = (struct task_struct *)resolve_sym("__init_task");
     SYM_RESOLVE(f_access_process_vm, "access_process_vm");
@@ -822,10 +769,6 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
         return -EINVAL;
     }
 
-    /* arm64 GKI has CONFIG_HAVE_SYSCALL_WRAPPERS: __arm64_sys_clock_gettime
-     * receives (const struct pt_regs *regs) as its only argument, so a
-     * per-syscall hook (narg=1) gives us the pt_regs to redirect user PC.
-     * Unlike hook_syscalln_gated, this is NOT blocked by KP's su uid gate. */
     if (!has_syscall_wrapper) {
         pr_err("[aimbot_kpm] kernel has no syscall wrapper; PC redirection unsupported\n");
         return -EINVAL;
@@ -850,6 +793,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
 
 static long aimbot_exit(void *__user reserved)
 {
+    (void)reserved; /* FIX: unused parameter */
     g_stop = 1;
     g_ready = 0;
     if (g_hook_installed) {
