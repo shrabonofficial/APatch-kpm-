@@ -30,8 +30,11 @@ jobs:
       - name: Build EL0 payload
         run: |
           set -euo pipefail
+          # NOTE: do NOT pass -mgeneral-regs-only here — the payload uses
+          # float/Vec3/Quat, and this flag is only valid for kernel code.
+          # -ffixed-x18 is kept (Android ARM64 platform/TLS register).
           aarch64-linux-gnu-gcc -O2 -fPIC -fno-stack-protector -nostdinc \
-              -fno-builtin -mgeneral-regs-only -ffixed-x18 \
+              -fno-builtin -ffixed-x18 \
               -I. -c payload.c -o payload.o
           aarch64-linux-gnu-ld -T payload.lds payload.o -o payload.elf
 
