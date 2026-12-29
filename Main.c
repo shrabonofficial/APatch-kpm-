@@ -2,12 +2,11 @@
  * main.c - APatch / KernelPatch KPM for Garena Free Fire V7A
  *          Full-memory AoB scan + memory patch (no payload, no PC redirection).
  *
- * Logic:
- *   1. Watchdog finds the game by package name (cmdline contains "com.dts.freefireth").
- *   2. Wait CFG_PATCH_DELAY_MS for game to fully load.
- *   3. Scan ALL readable user memory regions (from /proc/<pid>/maps) for the
- *      101-byte V7A pattern.
- *   4. For each match, read 4 bytes at match-0xBC and write to match-0xB8.
+ * Flow:
+ *   1. Watchdog finds game task by package name (cmdline contains "com.dts.freefireth").
+ *   2. Wait CFG_PATCH_DELAY_MS for game to load.
+ *   3. Scan ALL readable user memory (from /proc/<pid>/maps) for the 101-byte V7A pattern.
+ *   4. For each match: read 4 bytes at match-0xBC, write to match-0xB8.
  *   5. Verify the write by re-reading.
  */
 
@@ -168,20 +167,13 @@ static int vm_rw(struct task_struct *tsk, unsigned long addr, void *buf, int len
     return f_access_process_vm(tsk, addr, buf, len, flags);
 }
 
-/* ======================= GAME DETECTION (package only) ======================= */
+/* ======================= GAME DETECTION ======================= */
 static int verify_game_package(int tgid)
 {
     char cmd[512];
     int n = read_proc_file(tgid, "cmdline", cmd, sizeof(cmd));
-    if (n <= 0) {
-        pr_info("[aimbot_kpm] pkg read failed tgid=%d n=%d\n", tgid, n);
-        return 0;
-    }
-    int match = k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
-    if (match) {
-        pr_info("[aimbot_kpm] pkg MATCH tgid=%d cmd=%.40s\n", tgid, cmd);
-    }
-    return match;
+    if (n <= 0) return 0;
+    return k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
 }
 
 static int find_game_tgid(void)
@@ -191,9 +183,20 @@ static int find_game_tgid(void)
     int checked = 0;
     const struct task_struct_offset *o = &task_struct_offset;
 
-    if (!g_init_task || o->tasks_offset < 0 || o->tgid_offset < 0 ||
-        o->pid_offset < 0 || o->mm_offset < 0) {
-        pr_info("[aimbot_kpm] task_struct_offset invalid\n");
+    /* DIAGNOSTIC: print offsets once */
+    static int diag_done = 0;
+    if (!diag_done) {
+        pr_info("[aimbot_kpm] offsets: tasks=%d comm=%d tgid=%d pid=%d mm=%d\n",
+                (int)o->tasks_offset, (int)o->comm_offset,
+                (int)o->tgid_offset, (int)o->pid_offset, (int)o->mm_offset);
+        diag_done = 1;
+    }
+
+    /* Only require tasks + tgid + pid; ignore comm/mm */
+    if (!g_init_task || o->tasks_offset < 0 ||
+        o->tgid_offset < 0 || o->pid_offset < 0) {
+        pr_info("[aimbot_kpm] task_struct_offset invalid (tasks=%d tgid=%d pid=%d)\n",
+                (int)o->tasks_offset, (int)o->tgid_offset, (int)o->pid_offset);
         return 0;
     }
 
@@ -203,20 +206,19 @@ static int find_game_tgid(void)
         if (!p || is_bad_address(p)) return 0;
         if (++steps > 8192) return 0;
 
-        if (*(struct mm_struct **)((uintptr_t)p + o->mm_offset) == 0) continue;
         int tgid = *(int *)((uintptr_t)p + o->tgid_offset);
         int pid  = *(int *)((uintptr_t)p + o->pid_offset);
         if (tgid != pid || tgid <= 1) continue;
 
         checked++;
         if (verify_game_package(tgid)) {
+            pr_info("[aimbot_kpm] pkg MATCH tgid=%d\n", tgid);
             return tgid;
         }
     } while (p != g_init_task);
 
-    if (checked > 0) {
+    if (checked > 0)
         pr_info("[aimbot_kpm] find_game_tgid: checked %d leaders, no match\n", checked);
-    }
     return 0;
 }
 
@@ -226,8 +228,8 @@ static struct task_struct *find_task_by_tgid(int tgid)
     int steps = 0;
     const struct task_struct_offset *o = &task_struct_offset;
 
-    if (!g_init_task || o->tasks_offset < 0 || o->tgid_offset < 0 ||
-        o->mm_offset < 0) return NULL;
+    if (!g_init_task || o->tasks_offset < 0 || o->tgid_offset < 0)
+        return NULL;
 
     do {
         struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
@@ -235,14 +237,13 @@ static struct task_struct *find_task_by_tgid(int tgid)
         if (!p || is_bad_address(p)) return NULL;
         if (++steps > 8192) return NULL;
 
-        if (*(struct mm_struct **)((uintptr_t)p + o->mm_offset) == 0) continue;
         int p_tgid = *(int *)((uintptr_t)p + o->tgid_offset);
         if (p_tgid == tgid) return p;
     } while (p != g_init_task);
     return NULL;
 }
 
-/* ======================= AoB SCAN (full memory) ======================= */
+/* ======================= AoB SCAN ======================= */
 static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
 {
     int n = 0;
@@ -267,10 +268,6 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
     return n;
 }
 
-/*
- * Full-memory AoB scan: walks ALL readable user memory regions from
- * /proc/<pid>/maps, not just libil2cpp.so.
- */
 static u64 aob_scan_full(struct task_struct *tsk, const char *pattern, int max_results,
                          u64 *results, int *nresults)
 {
@@ -280,9 +277,9 @@ static u64 aob_scan_full(struct task_struct *tsk, const char *pattern, int max_r
         pr_warn("[aimbot_kpm] aob: parse failed\n");
         return 0;
     }
-    pr_info("[aimbot_kpm] aob: pattern length = %d bytes\n", plen);
+    pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
 
-    static char maps_buf[262144];  /* 256 KB for full maps */
+    static char maps_buf[262144];
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
     int n = read_proc_file(tgid, "maps", maps_buf, sizeof(maps_buf));
     if (n <= 0) {
@@ -324,7 +321,6 @@ static u64 aob_scan_full(struct task_struct *tsk, const char *pattern, int max_r
         int readable = (perms[0] == 'r');
         u64 size = end_addr - start;
 
-        /* Skip: not readable, too small, too big, kernel address */
         if (!readable || size < (u64)plen || size > (u64)(512 * 1024 * 1024)) {
             if (!nl) break;
             cur = nl + 1;
