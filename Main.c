@@ -6,18 +6,6 @@
  *   Kernel : Linux 4.9.337-MiThorium aarch64 (PREEMPT)
  *   Target : com.dts.freefireth (32-bit arm libil2cpp.so on 64-bit kernel)
  *   Loader : APatch / KernelPatch (KPM ABI)
- *
- * Flow:
- *   init   -> resolve symbols, validate task_struct_offset (log once if bad)
- *          -> spawn kthread
- *   kthread-> loop while !g_stop && !kthread_should_stop()
- *          -> safe task lookup (tgid match via task_struct_offset)
- *          -> streamed /proc/<pid>/maps parser (no truncation)
- *          -> AoB scan over all readable user regions (<= 32-bit)
- *          -> read match-0xBC -> write match-0xB8 -> verify
- *          -> atomic stats update
- *   ctl0   -> bounded status string (state, tgid, scans, matches, patched, last_err)
- *   exit   -> stop kthread, reset state
  */
 
 #include <compiler.h>
@@ -51,9 +39,9 @@ KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch (crash-safe) 
 #define CFG_WATCH_INTERVAL_MS       1000U
 #define CFG_PATCH_DELAY_MS          15000U
 #define CFG_RESCAN_INTERVAL_MS      5000U
-#define CFG_MAX_REGION_SIZE         (128UL * 1024 * 1024)  /* cap per region to avoid huge allocs */
+#define CFG_MAX_REGION_SIZE         (128UL * 1024 * 1024)
 #define CFG_MAPS_CHUNK              4096UL
-#define CFG_AOB_CHUNK               (16 * 1024)            /* 16 KB scan buffer */
+#define CFG_AOB_CHUNK               (16 * 1024)
 #define CFG_CMD_LINE_MAX            1024
 #define CFG_PATH_MAX                64
 
@@ -65,7 +53,7 @@ KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch (crash-safe) 
 #define READ_OFFSET                 0xBC
 #define WRITE_OFFSET                0xB8
 #define MAX_MATCHES                 32
-#define USER_32BIT_ADDR_LIMIT       0x00000000FFFFF000ULL  /* 32-bit userspace cap */
+#define USER_32BIT_ADDR_LIMIT       0x00000000FFFFF000ULL
 
 /* ======================= V7A PATTERN ======================= */
 static const char V7A_PATTERN[] =
@@ -102,13 +90,11 @@ static volatile int g_patch_done;
 static int g_game_tgid;
 static struct task_struct *g_watch_task;
 
-/* stats (updated from watchdog, read from ctl0) */
 static volatile unsigned int g_scans;
 static volatile unsigned int g_matches;
 static volatile unsigned int g_patched;
 static volatile int g_last_err;
 
-/* one-shot offsets diagnostic */
 static int g_offsets_logged;
 
 /* ======================= HELPERS ======================= */
@@ -310,12 +296,6 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
     return n;
 }
 
-/*
- * Streamed AoB scan:
- *   - read /proc/<pid>/maps in CFG_MAPS_CHUNK chunks
- *   - for each readable user VMA (<= USER_32BIT_ADDR_LIMIT), scan with CFG_AOB_CHUNK
- *   - no fixed 256 KB maps buffer, no truncation
- */
 static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
                              int max_results, u64 *results, int *nresults)
 {
@@ -330,22 +310,21 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
     loff_t pos = 0;
-    char *maps_chunk = NULL;
-    u8 *scan_buf = NULL;
 
-    maps_chunk = (char *)kzalloc ? NULL : NULL; /* no kmalloc; use static below */
-    /* Use static buffers (safe: single watchdog thread). */
     static char s_maps_chunk[CFG_MAPS_CHUNK + 1];
     static u8   s_scan_buf[CFG_AOB_CHUNK + 1];
-    maps_chunk = s_maps_chunk;
-    scan_buf = s_scan_buf;
+    static char s_combined[2 * CFG_MAPS_CHUNK + 1];
+    static char s_partial[CFG_MAPS_CHUNK + 1];
+
+    char *maps_chunk = s_maps_chunk;
+    u8 *scan_buf = s_scan_buf;
+    char *partial = s_partial;
+    int partial_len = 0;
 
     int found_count = 0;
     u64 first_found = 0;
     int regions_scanned = 0;
     u64 total_bytes = 0;
-    char partial[CFG_MAPS_CHUNK + 1];
-    int partial_len = 0;
 
     for (;;) {
         int n = read_proc_chunk(tgid, "maps", &pos, maps_chunk, CFG_MAPS_CHUNK);
@@ -355,18 +334,16 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
         char *work = maps_chunk;
         int work_len = n;
 
-        /* prepend leftover from previous chunk */
         if (partial_len > 0) {
-            static char combined[2 * CFG_MAPS_CHUNK + 1];
-            if (total > (int)sizeof(combined) - 1) total = sizeof(combined) - 1;
+            if (total > (int)sizeof(s_combined) - 1) total = sizeof(s_combined) - 1;
             int copy_prev = partial_len;
             if (copy_prev > total) copy_prev = total;
-            for (int i = 0; i < copy_prev; i++) combined[i] = partial[i];
+            for (int i = 0; i < copy_prev; i++) s_combined[i] = partial[i];
             int copy_new = total - copy_prev;
             if (copy_new > n) copy_new = n;
-            for (int i = 0; i < copy_new; i++) combined[copy_prev + i] = maps_chunk[i];
-            combined[total] = '\0';
-            work = combined;
+            for (int i = 0; i < copy_new; i++) s_combined[copy_prev + i] = maps_chunk[i];
+            s_combined[total] = '\0';
+            work = s_combined;
             work_len = total;
         } else {
             maps_chunk[n] = '\0';
@@ -374,25 +351,22 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 
         char *cur = work;
         char *end = work + work_len;
-        char *last_nl = NULL;
+        int saw_newline = 0;
 
         while (cur < end) {
             char *nl = cur;
             while (nl < end && *nl != '\n') nl++;
             if (nl >= end) {
-                /* partial line at end of chunk: stash for next iteration */
                 int remain = (int)(end - cur);
-                if (remain > (int)sizeof(partial) - 1) remain = sizeof(partial) - 1;
+                if (remain > (int)sizeof(s_partial) - 1) remain = sizeof(s_partial) - 1;
                 for (int i = 0; i < remain; i++) partial[i] = cur[i];
                 partial_len = remain;
-                last_nl = NULL;
+                saw_newline = 0;
                 break;
             }
             *nl = '\0';
-            last_nl = nl;
+            saw_newline = 1;
 
-            /* parse line: start-end perms offset dev inode [path] */
-            const char *p = cur;
             const char *dash = NULL;
             const char *sp = NULL;
             for (const char *q = cur; *q; q++) {
@@ -407,7 +381,6 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
                 int readable = (perms[0] == 'r');
                 u64 size = (end_addr > start) ? (end_addr - start) : 0;
 
-                /* sanity filters */
                 if (readable && size >= (u64)plen && size <= CFG_MAX_REGION_SIZE
                     && start < USER_32BIT_ADDR_LIMIT) {
 
@@ -448,7 +421,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
             cur = nl + 1;
         }
 
-        if (last_nl == NULL) break;  /* no full line in chunk; will retry */
+        if (!saw_newline) break;
     }
 
     *nresults = found_count;
@@ -488,7 +461,6 @@ static int do_v7a_patch(void)
     for (int i = 0; i < nresults; i++) {
         u64 addr = results[i];
 
-        /* underflow guards */
         if (addr < (u64)READ_OFFSET || addr < (u64)WRITE_OFFSET) {
             pr_warn("[aimbot_kpm] patch[%d]: addr=0x%llx too small\n", i, addr);
             continue;
