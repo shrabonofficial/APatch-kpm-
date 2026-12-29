@@ -4,78 +4,34 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Resolve or fetch official bmax121/KernelPatch headers
-if [ -z "${KP_DIR:-}" ]; then
-  if [ -d "${SCRIPT_DIR}/../KernelPatch/kernel/patch/include" ]; then
-    KP_DIR="$(cd "${SCRIPT_DIR}/../KernelPatch" && pwd)"
-  elif [ -d "/tmp/KernelPatch/kernel/patch/include" ]; then
-    KP_DIR="/tmp/KernelPatch"
-  else
-    echo "[KP] Cloning official bmax121/KernelPatch headers to /tmp/KernelPatch..."
-    git clone --depth=1 https://github.com/bmax121/KernelPatch.git /tmp/KernelPatch
-    KP_DIR="/tmp/KernelPatch"
-  fi
+# ---- Config ----
+KP_TAG="0.14.0"                        # MUST match APatch's KernelPatch version
+KP_DIR="${KP_DIR:-/tmp/KernelPatch}"
+TARGET_COMPILE="${TARGET_COMPILE:-aarch64-linux-gnu-}"
+
+# ---- Fetch KernelPatch at the exact tag ----
+if [ ! -f "${KP_DIR}/kpms/demo-hello/hello.lds" ]; then
+  echo "[KP] Cloning KernelPatch ${KP_TAG}..."
+  rm -rf "$KP_DIR"
+  git clone --depth=1 --branch "$KP_TAG" \
+    https://github.com/bmax121/KernelPatch.git "$KP_DIR"
 fi
 
 LDS_FILE="${KP_DIR}/kpms/demo-hello/hello.lds"
-if [ ! -f "$LDS_FILE" ]; then
-  echo "ERROR: KernelPatch linker script not found at $LDS_FILE"
-  exit 1
-fi
+[ -f "$LDS_FILE" ] || { echo "ERROR: linker script not found: $LDS_FILE"; exit 1; }
 
-CC_TYPE="gcc"
-if [ -n "${TARGET_COMPILE:-}" ] && command -v "${TARGET_COMPILE}gcc" >/dev/null 2>&1; then
-  CC="${TARGET_COMPILE}gcc"
-  LD="${TARGET_COMPILE}ld"
-  STRIP="${TARGET_COMPILE}strip"
-  READELF="${TARGET_COMPILE}readelf"
-  NM="${TARGET_COMPILE}nm"
-  CC_FLAGS=()
-elif command -v aarch64-none-elf-gcc >/dev/null 2>&1; then
-  CC="aarch64-none-elf-gcc"
-  LD="aarch64-none-elf-ld"
-  STRIP="aarch64-none-elf-strip"
-  READELF="aarch64-none-elf-readelf"
-  NM="aarch64-none-elf-nm"
-  CC_FLAGS=()
-else
-  NDK_ROOT="${ANDROID_NDK_ROOT:-}"
-  if [ -z "$NDK_ROOT" ]; then
-    for candidate in \
-      "/opt/android/sdk/ndk/26.1.10909125" \
-      "${ANDROID_HOME:-}/ndk/26.1.10909125" \
-      "${ANDROID_SDK_ROOT:-}/ndk/26.1.10909125"; do
-      if [ -d "$candidate" ]; then
-        NDK_ROOT="$candidate"
-        break
-      fi
-    done
-  fi
-  if [ -z "$NDK_ROOT" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
-    NDK_ROOT="$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1 || true)"
-  fi
-  NDK_BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-  if [ -x "${NDK_BIN}/clang" ] && [ -x "${NDK_BIN}/ld.lld" ]; then
-    CC="${NDK_BIN}/clang"
-    CC_FLAGS=(--target=aarch64-none-elf)
-    LD="${NDK_BIN}/ld.lld"
-    STRIP="${NDK_BIN}/llvm-strip"
-    READELF="${NDK_BIN}/llvm-readelf"
-    NM="${NDK_BIN}/llvm-nm"
-    CC_TYPE="clang"
-  elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-    CC="aarch64-linux-gnu-gcc"
-    CC_FLAGS=()
-    LD="aarch64-linux-gnu-ld"
-    STRIP="aarch64-linux-gnu-strip"
-    READELF="aarch64-linux-gnu-readelf"
-    NM="aarch64-linux-gnu-nm"
-  else
-    echo "ERROR: No AArch64 cross-compiler found (aarch64-none-elf-gcc, NDK clang, or aarch64-linux-gnu-gcc)."
-    exit 1
-  fi
-fi
+# ---- Toolchain ----
+CC="${TARGET_COMPILE}gcc"
+LD="${TARGET_COMPILE}ld"
+STRIP="${TARGET_COMPILE}strip"
+READELF="${TARGET_COMPILE}readelf"
+NM="${TARGET_COMPILE}nm"
 
+for tool in "$CC" "$LD" "$STRIP" "$READELF" "$NM"; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found"; exit 1; }
+done
+
+# ---- Build ----
 BUILD_DIR="${SCRIPT_DIR}/build"
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
@@ -96,58 +52,40 @@ CFLAGS=(
   -fno-builtin -fno-pic -fno-PIC -fno-pie
   -fno-stack-protector -fno-asynchronous-unwind-tables
   -fno-unwind-tables -fno-common -ffixed-x18
+  -fno-exceptions -mno-outline-atomics
 )
-
-if [ "$CC_TYPE" = "gcc" ]; then
-  CFLAGS+=(-fno-exceptions -mno-outline-atomics)
-fi
 
 OBJ="${BUILD_DIR}/Main.o"
 TARGET="${BUILD_DIR}/main.kpm"
 
-echo "[CC] Main.c -> $OBJ (KP_DIR=$KP_DIR, CC=$CC)"
-"$CC" "${CC_FLAGS[@]}" "${CFLAGS[@]}" "${INCLUDE_FLAGS[@]}" -c "${SCRIPT_DIR}/Main.c" -o "$OBJ"
+echo "[CC] Main.c -> $OBJ"
+"$CC" "${CFLAGS[@]}" "${INCLUDE_FLAGS[@]}" -c "${SCRIPT_DIR}/Main.c" -o "$OBJ"
 
-echo "[LD] Relocatable KPM link -> $TARGET"
-if [ "$CC_TYPE" = "gcc" ]; then
-  "$CC" -r -nostdlib -T "$LDS_FILE" "$OBJ" -o "$TARGET"
-else
-  "$LD" -r -nostdlib -T "$LDS_FILE" "$OBJ" -o "$TARGET"
-fi
+echo "[LD] link -> $TARGET"
+"$CC" -r -nostdlib -T "$LDS_FILE" "$OBJ" -o "$TARGET"
+"$STRIP" -g "$TARGET"
 
-if [ -x "$STRIP" ] || command -v "$STRIP" >/dev/null 2>&1; then
-  "$STRIP" -g "$TARGET"
-fi
+# ---- Verify ----
+echo "=== ELF Header ==="
+"$READELF" -h "$TARGET" | grep -E "Type:|Machine:"
 
-echo "=== ELF Header & KPM Sections ==="
-"$READELF" -h -S "$TARGET" | grep -E "Type:|Machine:|\.kpm\." || true
-
-echo "=== Undefined Kernel Imports ==="
+echo "=== Undefined Imports ==="
 UNDEFS="$("$NM" -u "$TARGET" | awk '{print $NF}' | sort -u)"
 echo "$UNDEFS"
 
 ALLOWED_REGEX='^(compat_copy_to_user|compat_strncpy_from_user|compat_sys_call_table|current_uid|has_syscall_wrapper|hook_compat_syscalln|hook_syscalln|kallsyms_lookup_name|kpver|kver|printk|sp_el0_is_current|sp_el0_is_thread_info|task_in_thread_info_offset|task_struct_offset|thread_info_in_task|thread_size|unhook_compat_syscalln|unhook_syscalln|kf_filp_close|kf_filp_open|kf_kernel_read|kf_memcpy|kf_memset|kf_snprintf|kf_strchr)$'
 for sym in $UNDEFS; do
-  if ! echo "$sym" | grep -qE "$ALLOWED_REGEX"; then
-    echo "ERROR: Unexpected undefined symbol in main.kpm: $sym"
-    exit 1
-  fi
+  echo "$sym" | grep -qE "$ALLOWED_REGEX" || { echo "ERROR: unexpected symbol: $sym"; exit 1; }
 done
 
-echo "=== Relocation Types Check ==="
+echo "=== Relocations ==="
 RELOCS="$("$READELF" -r "$TARGET" | awk '/R_AARCH64_/ {print $3}' | sort -u)"
 echo "$RELOCS"
-if echo "$RELOCS" | grep -qE "MOVW_UABS|GOT|PREL32"; then
-  echo "ERROR: Unsupported AArch64 relocation found in main.kpm!"
-  exit 1
-fi
+echo "$RELOCS" | grep -qE "MOVW_UABS|GOT|PREL32" && { echo "ERROR: unsupported relocation"; exit 1; } || true
 
-# FIXED: put main.kpm inside repo/dist so the workflow's verify/upload steps find it
-OUT_ROOT_DIST="${SCRIPT_DIR}/dist"
-mkdir -p "$OUT_ROOT_DIST"
-cp -f "$TARGET" "${OUT_ROOT_DIST}/main.kpm"
+# ---- Output ----
+mkdir -p "${SCRIPT_DIR}/dist"
+cp -f "$TARGET" "${SCRIPT_DIR}/dist/main.kpm"
 
-echo "[SUCCESS] Boot-safe 4.9.337-MiThorium main.kpm built:"
-echo "  - ${TARGET}"
-echo "  - ${OUT_ROOT_DIST}/main.kpm"
+echo "[SUCCESS] ${SCRIPT_DIR}/dist/main.kpm"
 ls -lh "$TARGET"
