@@ -21,35 +21,23 @@ jobs:
             gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu
 
-      - name: Fetch KernelPatch headers
-        run: |
-          git clone --depth=1 https://github.com/bmax121/KernelPatch.git /tmp/KernelPatch
-          echo "KP_DIR=/tmp/KernelPatch" >> $GITHUB_ENV
-          ls -l /tmp/KernelPatch/kpms/demo-hello/hello.lds
-
       - name: Build main.kpm
         run: |
           set -euo pipefail
           chmod +x ./build_kpm.sh
-          KP_DIR="$KP_DIR" TARGET_COMPILE="aarch64-linux-gnu-" ./build_kpm.sh
+          TARGET_COMPILE="aarch64-linux-gnu-" ./build_kpm.sh
 
       - name: Verify main.kpm
         run: |
           set -euo pipefail
           ls -lh dist/main.kpm
           echo "=== ELF header ==="
-          aarch64-linux-gnu-readelf -h dist/main.kpm | grep -E "Type:|Machine:" || true
+          aarch64-linux-gnu-readelf -h dist/main.kpm | grep -E "Type:|Machine:"
           echo "=== Undefined imports ==="
           aarch64-linux-gnu-nm -u dist/main.kpm | awk '{print $NF}' | sort -u
-          echo "=== verify AoB code present ==="
+          echo "=== AoB log strings ==="
           strings dist/main.kpm | grep -E "aimbot_kpm|watchdog running|GAME DETECTED|aob:" \
             || { echo "ERROR: expected aimbot log strings missing"; exit 1; }
-          echo "=== verify no leftover payload strings ==="
-          if strings dist/main.kpm | grep -qE "il2cpp_domain_get|COW.GamePlay"; then
-            echo "NOTE: payload strings still embedded (harmless — payload_bin.h is still included by Main.c? check Main.c)"
-          else
-            echo "OK: no payload strings embedded"
-          fi
 
       - name: Upload main.kpm
         uses: actions/upload-artifact@v4
