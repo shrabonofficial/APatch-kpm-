@@ -1,13 +1,23 @@
 /*
  * main.c - APatch / KernelPatch KPM for Garena Free Fire V7A
- *          Full-memory AoB scan + memory patch (no payload, no PC redirection).
+ *          Refactored, crash-safe full-memory AoB scan + memory patch.
+ *
+ * Environment:
+ *   Kernel : Linux 4.9.337-MiThorium aarch64 (PREEMPT)
+ *   Target : com.dts.freefireth (32-bit arm libil2cpp.so on 64-bit kernel)
+ *   Loader : APatch / KernelPatch (KPM ABI)
  *
  * Flow:
- *   1. Watchdog finds game task by package name (cmdline contains "com.dts.freefireth").
- *   2. Wait CFG_PATCH_DELAY_MS for game to load.
- *   3. Scan ALL readable user memory (from /proc/<pid>/maps) for the 101-byte V7A pattern.
- *   4. For each match: read 4 bytes at match-0xBC, write to match-0xB8.
- *   5. Verify the write by re-reading.
+ *   init   -> resolve symbols, validate task_struct_offset (log once if bad)
+ *          -> spawn kthread
+ *   kthread-> loop while !g_stop && !kthread_should_stop()
+ *          -> safe task lookup (tgid match via task_struct_offset)
+ *          -> streamed /proc/<pid>/maps parser (no truncation)
+ *          -> AoB scan over all readable user regions (<= 32-bit)
+ *          -> read match-0xBC -> write match-0xB8 -> verify
+ *          -> atomic stats update
+ *   ctl0   -> bounded status string (state, tgid, scans, matches, patched, last_err)
+ *   exit   -> stop kthread, reset state
  */
 
 #include <compiler.h>
@@ -32,29 +42,32 @@
 
 /* ======================= METADATA ======================= */
 KPM_NAME("aimbot_head_kpm");
-KPM_VERSION("1.0.0");
+KPM_VERSION("1.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
-KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch APatch KPM");
+KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch (crash-safe) APatch KPM");
 
 /* ======================= CONFIG ======================= */
-#define CFG_WATCH_INTERVAL_MS   1000U
-#define CFG_PATCH_DELAY_MS      15000U
-#define CFG_RESCAN_INTERVAL_MS  5000U
+#define CFG_WATCH_INTERVAL_MS       1000U
+#define CFG_PATCH_DELAY_MS          15000U
+#define CFG_RESCAN_INTERVAL_MS      5000U
+#define CFG_MAX_REGION_SIZE         (128UL * 1024 * 1024)  /* cap per region to avoid huge allocs */
+#define CFG_MAPS_CHUNK              4096UL
+#define CFG_AOB_CHUNK               (16 * 1024)            /* 16 KB scan buffer */
+#define CFG_CMD_LINE_MAX            1024
+#define CFG_PATH_MAX                64
 
-#define GAME_PKG_HINT           "com.dts.freefireth"
+#define GAME_PKG_HINT               "com.dts.freefireth"
 
-#define KP_FOLL_FORCE           0x10U
-#define KP_FOLL_WRITE           0x01U
+#define KP_FOLL_FORCE               0x10U
+#define KP_FOLL_WRITE               0x01U
 
-#define READ_OFFSET             0xBC
-#define WRITE_OFFSET            0xB8
-#define MAX_MATCHES             32
+#define READ_OFFSET                 0xBC
+#define WRITE_OFFSET                0xB8
+#define MAX_MATCHES                 32
+#define USER_32BIT_ADDR_LIMIT       0x00000000FFFFF000ULL  /* 32-bit userspace cap */
 
-/*
- * 101-byte V7A AoB pattern (Free Fire head aimbot).
- * "??" = wildcard.
- */
+/* ======================= V7A PATTERN ======================= */
 static const char V7A_PATTERN[] =
     "FF FF FF FF 00 00 00 00 00 00 00 00 00 00 00 00 "
     "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
@@ -72,10 +85,8 @@ static int (*f_access_process_vm)(struct task_struct *, unsigned long, void *, i
 static struct task_struct *(*f_kthread_create_on_node)(int (*)(void *), void *, int, const char *, ...);
 static int (*f_wake_up_process)(struct task_struct *);
 static int (*f_kthread_stop)(struct task_struct *);
+static bool (*f_kthread_should_stop)(void);
 static void (*f_msleep)(unsigned int);
-static u64 (*f_ktime_get_ns)(void);
-static u64 (*f_ktime_get_mono_fast_ns)(void);
-static u64 (*f_sched_clock)(void);
 static struct file *(*f_filp_open)(const char *, int, int);
 static int (*f_kernel_read)(struct file *, void *, unsigned long, loff_t *);
 static int (*f_filp_close)(struct file *, void *);
@@ -90,6 +101,15 @@ static volatile int g_stop;
 static volatile int g_patch_done;
 static int g_game_tgid;
 static struct task_struct *g_watch_task;
+
+/* stats (updated from watchdog, read from ctl0) */
+static volatile unsigned int g_scans;
+static volatile unsigned int g_matches;
+static volatile unsigned int g_patched;
+static volatile int g_last_err;
+
+/* one-shot offsets diagnostic */
+static int g_offsets_logged;
 
 /* ======================= HELPERS ======================= */
 static int k_strcontains(const char *hay, const char *needle, int maxlen)
@@ -113,21 +133,18 @@ static int hexval(char c)
     return -1;
 }
 
-static u64 parse_hex(const char *s)
+static u64 parse_hex(const char *s, const char **endp)
 {
     u64 v = 0;
-    while (*s) {
-        int h = hexval(*s++);
+    const char *p = s;
+    while (*p) {
+        int h = hexval(*p);
         if (h < 0) break;
         v = (v << 4) | (u64)h;
+        p++;
     }
+    if (endp) *endp = p;
     return v;
-}
-
-static char *find_nl(char *s, char *end)
-{
-    while (s < end && *s != '\n') s++;
-    return s < end ? s : 0;
 }
 
 static unsigned long resolve_sym(const char *name)
@@ -142,9 +159,27 @@ static unsigned long resolve_sym(const char *name)
     return kallsyms_lookup_name(buf);
 }
 
-static int read_proc_file(int tgid, const char *suffix, char *buf, int bufsz)
+static int read_proc_chunk(int tgid, const char *suffix, loff_t *pos,
+                           char *buf, unsigned long len)
 {
-    char path[64];
+    char path[CFG_PATH_MAX];
+    struct file *fp;
+    int n;
+
+    if (!f_filp_open || !f_kernel_read || !f_filp_close) return -1;
+
+    snprintf(path, sizeof(path), "/proc/%d/%s", tgid, suffix);
+    fp = f_filp_open(path, O_RDONLY, 0);
+    if (IS_ERR(fp)) return -1;
+    n = (int)f_kernel_read(fp, buf, len, pos);
+    f_filp_close(fp, 0);
+    if (n < 0) return -1;
+    return n;
+}
+
+static int read_proc_all(int tgid, const char *suffix, char *buf, int bufsz)
+{
+    char path[CFG_PATH_MAX];
     struct file *fp;
     loff_t pos = 0;
     int n;
@@ -167,11 +202,32 @@ static int vm_rw(struct task_struct *tsk, unsigned long addr, void *buf, int len
     return f_access_process_vm(tsk, addr, buf, len, flags);
 }
 
+/* ======================= OFFSET VALIDATION ======================= */
+static int offsets_valid(void)
+{
+    const struct task_struct_offset *o = &task_struct_offset;
+    if (!g_init_task) return 0;
+    if (o->tasks_offset < 0) return 0;
+    if (o->tgid_offset < 0) return 0;
+    if (o->pid_offset < 0) return 0;
+    return 1;
+}
+
+static void log_offsets_once(void)
+{
+    if (g_offsets_logged) return;
+    g_offsets_logged = 1;
+    const struct task_struct_offset *o = &task_struct_offset;
+    pr_info("[aimbot_kpm] offsets: tasks=%d comm=%d tgid=%d pid=%d mm=%d\n",
+            (int)o->tasks_offset, (int)o->comm_offset,
+            (int)o->tgid_offset, (int)o->pid_offset, (int)o->mm_offset);
+}
+
 /* ======================= GAME DETECTION ======================= */
 static int verify_game_package(int tgid)
 {
-    char cmd[512];
-    int n = read_proc_file(tgid, "cmdline", cmd, sizeof(cmd));
+    char cmd[CFG_CMD_LINE_MAX];
+    int n = read_proc_all(tgid, "cmdline", cmd, sizeof(cmd));
     if (n <= 0) return 0;
     return k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
 }
@@ -183,27 +239,13 @@ static int find_game_tgid(void)
     int checked = 0;
     const struct task_struct_offset *o = &task_struct_offset;
 
-    /* DIAGNOSTIC: print offsets once */
-    static int diag_done = 0;
-    if (!diag_done) {
-        pr_info("[aimbot_kpm] offsets: tasks=%d comm=%d tgid=%d pid=%d mm=%d\n",
-                (int)o->tasks_offset, (int)o->comm_offset,
-                (int)o->tgid_offset, (int)o->pid_offset, (int)o->mm_offset);
-        diag_done = 1;
-    }
-
-    /* Only require tasks + tgid + pid; ignore comm/mm */
-    if (!g_init_task || o->tasks_offset < 0 ||
-        o->tgid_offset < 0 || o->pid_offset < 0) {
-        pr_info("[aimbot_kpm] task_struct_offset invalid (tasks=%d tgid=%d pid=%d)\n",
-                (int)o->tasks_offset, (int)o->tgid_offset, (int)o->pid_offset);
-        return 0;
-    }
+    if (!offsets_valid()) return 0;
 
     do {
         struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
-        p = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
-        if (!p || is_bad_address(p)) return 0;
+        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
+        if (!next || is_bad_address(next)) return 0;
+        p = next;
         if (++steps > 8192) return 0;
 
         int tgid = *(int *)((uintptr_t)p + o->tgid_offset);
@@ -228,13 +270,13 @@ static struct task_struct *find_task_by_tgid(int tgid)
     int steps = 0;
     const struct task_struct_offset *o = &task_struct_offset;
 
-    if (!g_init_task || o->tasks_offset < 0 || o->tgid_offset < 0)
-        return NULL;
+    if (!offsets_valid()) return NULL;
 
     do {
         struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
-        p = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
-        if (!p || is_bad_address(p)) return NULL;
+        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
+        if (!next || is_bad_address(next)) return NULL;
+        p = next;
         if (++steps > 8192) return NULL;
 
         int p_tgid = *(int *)((uintptr_t)p + o->tgid_offset);
@@ -268,110 +310,154 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
     return n;
 }
 
-static u64 aob_scan_full(struct task_struct *tsk, const char *pattern, int max_results,
-                         u64 *results, int *nresults)
+/*
+ * Streamed AoB scan:
+ *   - read /proc/<pid>/maps in CFG_MAPS_CHUNK chunks
+ *   - for each readable user VMA (<= USER_32BIT_ADDR_LIMIT), scan with CFG_AOB_CHUNK
+ *   - no fixed 256 KB maps buffer, no truncation
+ */
+static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
+                             int max_results, u64 *results, int *nresults)
 {
     u8 pat[256], mask[256];
     int plen = parse_aob(pattern, pat, mask, sizeof(pat));
     if (plen <= 0) {
         pr_warn("[aimbot_kpm] aob: parse failed\n");
+        g_last_err = -EINVAL;
         return 0;
     }
     pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
 
-    static char maps_buf[262144];
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
-    int n = read_proc_file(tgid, "maps", maps_buf, sizeof(maps_buf));
-    if (n <= 0) {
-        pr_warn("[aimbot_kpm] aob: maps read failed\n");
-        return 0;
-    }
+    loff_t pos = 0;
+    char *maps_chunk = NULL;
+    u8 *scan_buf = NULL;
 
-    static u8 chunk_buf[64 * 1024];
-    int chunk_size = sizeof(chunk_buf);
+    maps_chunk = (char *)kzalloc ? NULL : NULL; /* no kmalloc; use static below */
+    /* Use static buffers (safe: single watchdog thread). */
+    static char s_maps_chunk[CFG_MAPS_CHUNK + 1];
+    static u8   s_scan_buf[CFG_AOB_CHUNK + 1];
+    maps_chunk = s_maps_chunk;
+    scan_buf = s_scan_buf;
 
-    char *cur = maps_buf, *end = maps_buf + n;
     int found_count = 0;
     u64 first_found = 0;
     int regions_scanned = 0;
     u64 total_bytes = 0;
+    char partial[CFG_MAPS_CHUNK + 1];
+    int partial_len = 0;
 
-    while (cur < end && found_count < max_results) {
-        char *nl = find_nl(cur, end);
-        char *line_end = nl ? nl : end;
-        *line_end = '\0';
+    for (;;) {
+        int n = read_proc_chunk(tgid, "maps", &pos, maps_chunk, CFG_MAPS_CHUNK);
+        if (n <= 0) break;
 
-        char *dash = (char *)strchr(cur, '-');
-        if (!dash) {
-            if (!nl) break;
-            cur = nl + 1;
-            continue;
+        int total = partial_len + n;
+        char *work = maps_chunk;
+        int work_len = n;
+
+        /* prepend leftover from previous chunk */
+        if (partial_len > 0) {
+            static char combined[2 * CFG_MAPS_CHUNK + 1];
+            if (total > (int)sizeof(combined) - 1) total = sizeof(combined) - 1;
+            int copy_prev = partial_len;
+            if (copy_prev > total) copy_prev = total;
+            for (int i = 0; i < copy_prev; i++) combined[i] = partial[i];
+            int copy_new = total - copy_prev;
+            if (copy_new > n) copy_new = n;
+            for (int i = 0; i < copy_new; i++) combined[copy_prev + i] = maps_chunk[i];
+            combined[total] = '\0';
+            work = combined;
+            work_len = total;
+        } else {
+            maps_chunk[n] = '\0';
         }
 
-        u64 start = parse_hex(cur);
-        u64 end_addr = parse_hex(dash + 1);
-        char *sp = (char *)strchr(cur, ' ');
-        if (!sp) {
-            if (!nl) break;
-            cur = nl + 1;
-            continue;
-        }
+        char *cur = work;
+        char *end = work + work_len;
+        char *last_nl = NULL;
 
-        char *perms = sp + 1;
-        int readable = (perms[0] == 'r');
-        u64 size = end_addr - start;
-
-        if (!readable || size < (u64)plen || size > (u64)(512 * 1024 * 1024)) {
-            if (!nl) break;
-            cur = nl + 1;
-            continue;
-        }
-        if (start > 0x0000800000000000ULL) {
-            if (!nl) break;
-            cur = nl + 1;
-            continue;
-        }
-
-        regions_scanned++;
-        total_bytes += size;
-
-        u64 off = start;
-        while (off < end_addr && found_count < max_results) {
-            int chunk = (end_addr - off > (u64)chunk_size) ? chunk_size : (int)(end_addr - off);
-            int got = vm_rw(tsk, off, chunk_buf, chunk, 0);
-            if (got != chunk) {
-                off += chunk;
-                continue;
+        while (cur < end) {
+            char *nl = cur;
+            while (nl < end && *nl != '\n') nl++;
+            if (nl >= end) {
+                /* partial line at end of chunk: stash for next iteration */
+                int remain = (int)(end - cur);
+                if (remain > (int)sizeof(partial) - 1) remain = sizeof(partial) - 1;
+                for (int i = 0; i < remain; i++) partial[i] = cur[i];
+                partial_len = remain;
+                last_nl = NULL;
+                break;
             }
-            for (int i = 0; i + plen <= chunk; i++) {
-                int match = 1;
-                for (int j = 0; j < plen; j++) {
-                    if (mask[j] && chunk_buf[i + j] != pat[j]) {
-                        match = 0;
-                        break;
+            *nl = '\0';
+            last_nl = nl;
+
+            /* parse line: start-end perms offset dev inode [path] */
+            const char *p = cur;
+            const char *dash = NULL;
+            const char *sp = NULL;
+            for (const char *q = cur; *q; q++) {
+                if (*q == '-' && !dash) dash = q;
+                else if (*q == ' ' && !sp) { sp = q; break; }
+            }
+
+            if (dash && sp && dash > cur && dash < sp) {
+                u64 start = parse_hex(cur, NULL);
+                u64 end_addr = parse_hex(dash + 1, NULL);
+                const char *perms = sp + 1;
+                int readable = (perms[0] == 'r');
+                u64 size = (end_addr > start) ? (end_addr - start) : 0;
+
+                /* sanity filters */
+                if (readable && size >= (u64)plen && size <= CFG_MAX_REGION_SIZE
+                    && start < USER_32BIT_ADDR_LIMIT) {
+
+                    regions_scanned++;
+                    total_bytes += size;
+
+                    u64 off = start;
+                    while (off < end_addr && found_count < max_results) {
+                        int chunk = (end_addr - off > CFG_AOB_CHUNK)
+                                    ? CFG_AOB_CHUNK : (int)(end_addr - off);
+                        int got = vm_rw(tsk, off, scan_buf, chunk, 0);
+                        if (got != chunk) {
+                            off += chunk;
+                            continue;
+                        }
+                        for (int i = 0; i + plen <= chunk; i++) {
+                            int match = 1;
+                            for (int j = 0; j < plen; j++) {
+                                if (mask[j] && scan_buf[i + j] != pat[j]) {
+                                    match = 0;
+                                    break;
+                                }
+                            }
+                            if (match) {
+                                u64 match_addr = off + i;
+                                if (found_count < max_results) {
+                                    results[found_count++] = match_addr;
+                                    if (found_count == 1) first_found = match_addr;
+                                }
+                                i += plen - 1;
+                            }
+                        }
+                        off += chunk;
                     }
                 }
-                if (match) {
-                    u64 match_addr = off + i;
-                    if (found_count < max_results) {
-                        results[found_count++] = match_addr;
-                        if (found_count == 1) first_found = match_addr;
-                    }
-                    i += plen - 1;
-                }
             }
-            off += chunk;
+
+            cur = nl + 1;
         }
-        if (!nl) break;
-        cur = nl + 1;
+
+        if (last_nl == NULL) break;  /* no full line in chunk; will retry */
     }
 
     *nresults = found_count;
+    g_scans++;
+    g_matches += found_count;
     pr_info("[aimbot_kpm] aob: scanned %d regions (%llu MB), %d match(es)\n",
             regions_scanned, (u64)(total_bytes >> 20), found_count);
-    if (found_count > 0) {
+    if (found_count > 0)
         pr_info("[aimbot_kpm] aob: first match = 0x%llx\n", (u64)first_found);
-    }
     return first_found;
 }
 
@@ -386,12 +472,13 @@ static int do_v7a_patch(void)
     struct task_struct *tsk = find_task_by_tgid(tgid);
     if (!tsk) {
         pr_warn("[aimbot_kpm] patch: task not found for tgid=%d\n", tgid);
+        g_last_err = -ESRCH;
         return 0;
     }
 
     u64 results[MAX_MATCHES];
     int nresults = 0;
-    aob_scan_full(tsk, V7A_PATTERN, MAX_MATCHES, results, &nresults);
+    aob_scan_streamed(tsk, V7A_PATTERN, MAX_MATCHES, results, &nresults);
     if (nresults == 0) {
         pr_info("[aimbot_kpm] patch: no match, will retry\n");
         return 0;
@@ -400,16 +487,25 @@ static int do_v7a_patch(void)
     int patched = 0;
     for (int i = 0; i < nresults; i++) {
         u64 addr = results[i];
+
+        /* underflow guards */
+        if (addr < (u64)READ_OFFSET || addr < (u64)WRITE_OFFSET) {
+            pr_warn("[aimbot_kpm] patch[%d]: addr=0x%llx too small\n", i, addr);
+            continue;
+        }
+
         int value = 0;
         if (vm_rw(tsk, addr - READ_OFFSET, &value, 4, 0) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: read 0x%llx failed\n",
                     i, (u64)(addr - READ_OFFSET));
+            g_last_err = -EIO;
             continue;
         }
         int value2 = value;
         if (vm_rw(tsk, addr - WRITE_OFFSET, &value2, 4, 1) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: write 0x%llx failed\n",
                     i, (u64)(addr - WRITE_OFFSET));
+            g_last_err = -EIO;
             continue;
         }
         int verify = 0;
@@ -426,6 +522,7 @@ static int do_v7a_patch(void)
                     i, value, verify);
         }
     }
+    g_patched += patched;
     pr_info("[aimbot_kpm] patch: %d/%d patched\n", patched, nresults);
     return (patched > 0);
 }
@@ -438,7 +535,7 @@ static int game_watchdog(void *data)
     int detected_ticks = 0;
     int rescan_ticks = 0;
 
-    while (!g_stop) {
+    while (!g_stop && !(f_kthread_should_stop && f_kthread_should_stop())) {
         int tgid = find_game_tgid();
         if (!tgid) {
             if (last_tgid) {
@@ -462,7 +559,7 @@ static int game_watchdog(void *data)
         }
         if (!g_patch_done) {
             detected_ticks++;
-            if (detected_ticks * CFG_WATCH_INTERVAL_MS >= CFG_PATCH_DELAY_MS) {
+            if ((unsigned long)detected_ticks * CFG_WATCH_INTERVAL_MS >= CFG_PATCH_DELAY_MS) {
                 rescan_ticks++;
                 if (rescan_ticks == 1 ||
                     (rescan_ticks % (CFG_RESCAN_INTERVAL_MS / CFG_WATCH_INTERVAL_MS)) == 0) {
@@ -479,20 +576,34 @@ static int game_watchdog(void *data)
     return 0;
 }
 
-/* ======================= CTL0 / INIT / EXIT ======================= */
+/* ======================= CTL0 ======================= */
 static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 {
     (void)args;
-    (void)out_msg;
-    (void)outlen;
+    if (!out_msg || outlen <= 0) return 0;
+
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+        "state=%s tgid=%d scans=%u matches=%u patched=%u last_err=%d",
+        g_patch_done ? "patched" : (g_game_tgid ? "ready" : "idle"),
+        g_game_tgid, g_scans, g_matches, g_patched, g_last_err);
+
+    int copy = n;
+    if (copy > (int)sizeof(buf) - 1) copy = (int)sizeof(buf) - 1;
+    if (copy > outlen) copy = outlen;
+
+    compat_copy_to_user(out_msg, buf, copy);
     return 0;
 }
 
+/* ======================= INIT ======================= */
 static long aimbot_init(const char *args, const char *event, void *__user reserved)
 {
     (void)args;
     (void)event;
     (void)reserved;
+
+    g_offsets_logged = 0;
     pr_info("[aimbot_kpm] init\n");
 
     g_init_task = (struct task_struct *)resolve_sym("init_task");
@@ -501,22 +612,8 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     SYM_RESOLVE(f_kthread_create_on_node, "kthread_create_on_node");
     SYM_RESOLVE(f_wake_up_process, "wake_up_process");
     SYM_RESOLVE(f_kthread_stop, "kthread_stop");
+    SYM_RESOLVE(f_kthread_should_stop, "kthread_should_stop");
     SYM_RESOLVE(f_msleep, "msleep");
-
-    SYM_RESOLVE(f_ktime_get_ns, "ktime_get_ns");
-    if (!f_ktime_get_ns) {
-        SYM_RESOLVE(f_ktime_get_mono_fast_ns, "ktime_get_mono_fast_ns");
-        if (f_ktime_get_mono_fast_ns) {
-            f_ktime_get_ns = (u64 (*)(void))f_ktime_get_mono_fast_ns;
-            pr_info("[aimbot_kpm] using ktime_get_mono_fast_ns\n");
-        } else {
-            SYM_RESOLVE(f_sched_clock, "sched_clock");
-            if (f_sched_clock) {
-                f_ktime_get_ns = (u64 (*)(void))f_sched_clock;
-                pr_info("[aimbot_kpm] using sched_clock\n");
-            }
-        }
-    }
     SYM_RESOLVE(f_filp_open, "filp_open");
     SYM_RESOLVE(f_kernel_read, "kernel_read");
     SYM_RESOLVE(f_filp_close, "filp_close");
@@ -528,8 +625,20 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
         return -EINVAL;
     }
 
+    log_offsets_once();
+    if (!offsets_valid()) {
+        pr_err("[aimbot_kpm] task_struct_offset invalid; aborting\n");
+        return -EINVAL;
+    }
+
     g_stop = 0;
     g_patch_done = 0;
+    g_game_tgid = 0;
+    g_scans = 0;
+    g_matches = 0;
+    g_patched = 0;
+    g_last_err = 0;
+
     g_watch_task = f_kthread_create_on_node(game_watchdog, 0, -1, "aimbot_kpm_wd");
     if (IS_ERR(g_watch_task) || !g_watch_task) {
         pr_err("[aimbot_kpm] kthread create failed\n");
@@ -540,6 +649,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     return 0;
 }
 
+/* ======================= EXIT ======================= */
 static long aimbot_exit(void *__user reserved)
 {
     (void)reserved;
@@ -548,6 +658,12 @@ static long aimbot_exit(void *__user reserved)
         f_kthread_stop(g_watch_task);
         g_watch_task = 0;
     }
+    g_patch_done = 0;
+    g_game_tgid = 0;
+    g_scans = 0;
+    g_matches = 0;
+    g_patched = 0;
+    g_last_err = 0;
     pr_info("[aimbot_kpm] unloaded\n");
     return 0;
 }
