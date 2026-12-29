@@ -1,6 +1,14 @@
 /*
  * main.c - APatch / KernelPatch KPM for Garena Free Fire V7A
- *          AoB scan + memory patch (no payload, no PC redirection).
+ *          Full-memory AoB scan + memory patch (no payload, no PC redirection).
+ *
+ * Logic:
+ *   1. Watchdog finds the game by package name (cmdline contains "com.dts.freefireth").
+ *   2. Wait CFG_PATCH_DELAY_MS for game to fully load.
+ *   3. Scan ALL readable user memory regions (from /proc/<pid>/maps) for the
+ *      101-byte V7A pattern.
+ *   4. For each match, read 4 bytes at match-0xBC and write to match-0xB8.
+ *   5. Verify the write by re-reading.
  */
 
 #include <compiler.h>
@@ -28,14 +36,13 @@ KPM_NAME("aimbot_head_kpm");
 KPM_VERSION("1.0.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
-KPM_DESCRIPTION("Free Fire V7A AoB scan + memory patch (no payload) APatch KPM");
+KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch APatch KPM");
 
 /* ======================= CONFIG ======================= */
 #define CFG_WATCH_INTERVAL_MS   1000U
 #define CFG_PATCH_DELAY_MS      15000U
 #define CFG_RESCAN_INTERVAL_MS  5000U
 
-#define GAME_COMM_PREFIX        "com.dts.freefir"
 #define GAME_PKG_HINT           "com.dts.freefireth"
 
 #define KP_FOLL_FORCE           0x10U
@@ -45,6 +52,10 @@ KPM_DESCRIPTION("Free Fire V7A AoB scan + memory patch (no payload) APatch KPM")
 #define WRITE_OFFSET            0xB8
 #define MAX_MATCHES             32
 
+/*
+ * 101-byte V7A AoB pattern (Free Fire head aimbot).
+ * "??" = wildcard.
+ */
 static const char V7A_PATTERN[] =
     "FF FF FF FF 00 00 00 00 00 00 00 00 00 00 00 00 "
     "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
@@ -82,16 +93,6 @@ static int g_game_tgid;
 static struct task_struct *g_watch_task;
 
 /* ======================= HELPERS ======================= */
-static int k_strprefix(const char *s, const char *prefix)
-{
-    while (*prefix) {
-        if (*s != *prefix) return 0;
-        s++;
-        prefix++;
-    }
-    return 1;
-}
-
 static int k_strcontains(const char *hay, const char *needle, int maxlen)
 {
     int n = 0;
@@ -167,22 +168,34 @@ static int vm_rw(struct task_struct *tsk, unsigned long addr, void *buf, int len
     return f_access_process_vm(tsk, addr, buf, len, flags);
 }
 
-/* ======================= GAME DETECTION ======================= */
-static int verify_game_cmdline(int tgid)
+/* ======================= GAME DETECTION (package only) ======================= */
+static int verify_game_package(int tgid)
 {
     char cmd[512];
-    if (read_proc_file(tgid, "cmdline", cmd, sizeof(cmd)) <= 0) return 0;
-    return k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
+    int n = read_proc_file(tgid, "cmdline", cmd, sizeof(cmd));
+    if (n <= 0) {
+        pr_info("[aimbot_kpm] pkg read failed tgid=%d n=%d\n", tgid, n);
+        return 0;
+    }
+    int match = k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
+    if (match) {
+        pr_info("[aimbot_kpm] pkg MATCH tgid=%d cmd=%.40s\n", tgid, cmd);
+    }
+    return match;
 }
 
 static int find_game_tgid(void)
 {
     struct task_struct *p = g_init_task;
     int steps = 0;
+    int checked = 0;
     const struct task_struct_offset *o = &task_struct_offset;
 
-    if (!g_init_task || o->tasks_offset < 0 || o->comm_offset < 0 ||
-        o->tgid_offset < 0 || o->pid_offset < 0 || o->mm_offset < 0) return 0;
+    if (!g_init_task || o->tasks_offset < 0 || o->tgid_offset < 0 ||
+        o->pid_offset < 0 || o->mm_offset < 0) {
+        pr_info("[aimbot_kpm] task_struct_offset invalid\n");
+        return 0;
+    }
 
     do {
         struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
@@ -195,11 +208,15 @@ static int find_game_tgid(void)
         int pid  = *(int *)((uintptr_t)p + o->pid_offset);
         if (tgid != pid || tgid <= 1) continue;
 
-        const char *comm = (const char *)((uintptr_t)p + o->comm_offset);
-        if (!k_strprefix(comm, GAME_COMM_PREFIX)) continue;
-        if (!verify_game_cmdline(tgid)) continue;
-        return tgid;
+        checked++;
+        if (verify_game_package(tgid)) {
+            return tgid;
+        }
     } while (p != g_init_task);
+
+    if (checked > 0) {
+        pr_info("[aimbot_kpm] find_game_tgid: checked %d leaders, no match\n", checked);
+    }
     return 0;
 }
 
@@ -225,7 +242,7 @@ static struct task_struct *find_task_by_tgid(int tgid)
     return NULL;
 }
 
-/* ======================= AoB SCAN ======================= */
+/* ======================= AoB SCAN (full memory) ======================= */
 static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
 {
     int n = 0;
@@ -250,8 +267,12 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
     return n;
 }
 
-static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_results,
-                    u64 *results, int *nresults)
+/*
+ * Full-memory AoB scan: walks ALL readable user memory regions from
+ * /proc/<pid>/maps, not just libil2cpp.so.
+ */
+static u64 aob_scan_full(struct task_struct *tsk, const char *pattern, int max_results,
+                         u64 *results, int *nresults)
 {
     u8 pat[256], mask[256];
     int plen = parse_aob(pattern, pat, mask, sizeof(pat));
@@ -259,9 +280,9 @@ static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_result
         pr_warn("[aimbot_kpm] aob: parse failed\n");
         return 0;
     }
-    pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
+    pr_info("[aimbot_kpm] aob: pattern length = %d bytes\n", plen);
 
-    static char maps_buf[131072];
+    static char maps_buf[262144];  /* 256 KB for full maps */
     int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
     int n = read_proc_file(tgid, "maps", maps_buf, sizeof(maps_buf));
     if (n <= 0) {
@@ -276,6 +297,7 @@ static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_result
     int found_count = 0;
     u64 first_found = 0;
     int regions_scanned = 0;
+    u64 total_bytes = 0;
 
     while (cur < end && found_count < max_results) {
         char *nl = find_nl(cur, end);
@@ -302,7 +324,8 @@ static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_result
         int readable = (perms[0] == 'r');
         u64 size = end_addr - start;
 
-        if (!readable || size < (u64)plen || size > (u64)(256 * 1024 * 1024)) {
+        /* Skip: not readable, too small, too big, kernel address */
+        if (!readable || size < (u64)plen || size > (u64)(512 * 1024 * 1024)) {
             if (!nl) break;
             cur = nl + 1;
             continue;
@@ -314,6 +337,8 @@ static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_result
         }
 
         regions_scanned++;
+        total_bytes += size;
+
         u64 off = start;
         while (off < end_addr && found_count < max_results) {
             int chunk = (end_addr - off > (u64)chunk_size) ? chunk_size : (int)(end_addr - off);
@@ -346,8 +371,8 @@ static u64 aob_scan(struct task_struct *tsk, const char *pattern, int max_result
     }
 
     *nresults = found_count;
-    pr_info("[aimbot_kpm] aob: scanned %d regions, %d match(es)\n",
-            regions_scanned, found_count);
+    pr_info("[aimbot_kpm] aob: scanned %d regions (%llu MB), %d match(es)\n",
+            regions_scanned, (u64)(total_bytes >> 20), found_count);
     if (found_count > 0) {
         pr_info("[aimbot_kpm] aob: first match = 0x%llx\n", (u64)first_found);
     }
@@ -370,7 +395,7 @@ static int do_v7a_patch(void)
 
     u64 results[MAX_MATCHES];
     int nresults = 0;
-    aob_scan(tsk, V7A_PATTERN, MAX_MATCHES, results, &nresults);
+    aob_scan_full(tsk, V7A_PATTERN, MAX_MATCHES, results, &nresults);
     if (nresults == 0) {
         pr_info("[aimbot_kpm] patch: no match, will retry\n");
         return 0;
@@ -487,10 +512,12 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
         SYM_RESOLVE(f_ktime_get_mono_fast_ns, "ktime_get_mono_fast_ns");
         if (f_ktime_get_mono_fast_ns) {
             f_ktime_get_ns = (u64 (*)(void))f_ktime_get_mono_fast_ns;
+            pr_info("[aimbot_kpm] using ktime_get_mono_fast_ns\n");
         } else {
             SYM_RESOLVE(f_sched_clock, "sched_clock");
             if (f_sched_clock) {
                 f_ktime_get_ns = (u64 (*)(void))f_sched_clock;
+                pr_info("[aimbot_kpm] using sched_clock\n");
             }
         }
     }
