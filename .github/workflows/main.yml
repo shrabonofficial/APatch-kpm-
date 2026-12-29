@@ -27,54 +27,6 @@ jobs:
           echo "KP_DIR=/tmp/KernelPatch" >> $GITHUB_ENV
           ls -l /tmp/KernelPatch/kpms/demo-hello/hello.lds
 
-      - name: Build EL0 payload
-        run: |
-          set -euo pipefail
-          # NOTE: do NOT pass -mgeneral-regs-only here — the payload uses
-          # float/Vec3/Quat, and this flag is only valid for kernel code.
-          # -ffixed-x18 is kept (Android ARM64 platform/TLS register).
-          aarch64-linux-gnu-gcc -O2 -fPIC -fno-stack-protector -nostdinc \
-              -fno-builtin -ffixed-x18 \
-              -I. -c payload.c -o payload.o
-          aarch64-linux-gnu-ld -T payload.lds payload.o -o payload.elf
-
-          echo "=== Relocations in payload.elf ==="
-          RELOCS="$(aarch64-linux-gnu-readelf -r payload.elf | grep -E 'R_AARCH64_' || true)"
-          echo "$RELOCS"
-          if [ -n "$RELOCS" ]; then
-            echo "ERROR: payload.elf contains AArch64 relocations (must be PIC):"
-            echo "$RELOCS"
-            exit 1
-          fi
-
-          aarch64-linux-gnu-objcopy -O binary payload.elf payload.bin
-
-          SIZE=$(stat -c%s payload.bin)
-          echo "payload.bin size = $SIZE bytes"
-          if [ "$SIZE" -gt 4096 ]; then
-            echo "ERROR: payload.bin ($SIZE) exceeds one page (4096)"
-            exit 1
-          fi
-
-          strings payload.bin | grep -q "COW.GamePlay" \
-            || { echo "ERROR: payload strings missing"; exit 1; }
-
-      - name: Generate payload_bin.h
-        run: |
-          set -euo pipefail
-          {
-            echo "/* Auto-generated from payload.bin (ARM64 PIC IL2CPP executor). */"
-            echo "#ifndef PAYLOAD_BIN_H"
-            echo "#define PAYLOAD_BIN_H"
-            echo "static const unsigned char payload_code[] = {"
-            xxd -i < payload.bin
-            echo "};"
-            echo "static const unsigned int payload_code_len = $(stat -c%s payload.bin);"
-            echo "#endif"
-          } > payload_bin.h
-          grep -q "payload_code" payload_bin.h
-          grep -q "payload_code_len" payload_bin.h
-
       - name: Build main.kpm
         run: |
           set -euo pipefail
@@ -89,18 +41,18 @@ jobs:
           aarch64-linux-gnu-readelf -h dist/main.kpm | grep -E "Type:|Machine:" || true
           echo "=== Undefined imports ==="
           aarch64-linux-gnu-nm -u dist/main.kpm | awk '{print $NF}' | sort -u
-          echo "=== payload embedded? ==="
-          strings dist/main.kpm | grep -E "il2cpp_domain_get|/proc/self/maps|COW.GamePlay" \
-            || { echo "ERROR: payload strings not found in main.kpm"; exit 1; }
+          echo "=== verify AoB code present ==="
+          strings dist/main.kpm | grep -E "aimbot_kpm|watchdog running|GAME DETECTED|aob:" \
+            || { echo "ERROR: expected aimbot log strings missing"; exit 1; }
+          echo "=== verify no leftover payload strings ==="
+          if strings dist/main.kpm | grep -qE "il2cpp_domain_get|COW.GamePlay"; then
+            echo "NOTE: payload strings still embedded (harmless — payload_bin.h is still included by Main.c? check Main.c)"
+          else
+            echo "OK: no payload strings embedded"
+          fi
 
       - name: Upload main.kpm
         uses: actions/upload-artifact@v4
         with:
           name: main-kpm
           path: dist/main.kpm
-
-      - name: Upload payload_bin.h
-        uses: actions/upload-artifact@v4
-        with:
-          name: payload-bin-h
-          path: payload_bin.h
