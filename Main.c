@@ -2,16 +2,9 @@
  * Main.c - APatch / KernelPatch KPM (Garena Free Fire V7A)
  *          Crash-safe full-memory AoB scan + neck offset patch.
  *
- * Environment:
- *   Kernel : Linux 4.9.337-MiThorium aarch64 (PREEMPT)
- *   Target : com.dts.freefireth (32-bit ARMv7a libil2cpp.so)
- *   Loader : APatch / KernelPatch (KPM ABI)
- *
- * PC-equivalent logic:
- *   Pattern base = AOB match address
- *   Read  addr   = base + 0xBC   (4-byte value)
- *   Write addr   = base + 0xB8   (copy value read from 0xBC)
- *   Verify write afterwards.
+ * Kernel : Linux 4.9.337-MiThorium aarch64
+ * Target : com.dts.freefireth (ARMv7a 32-bit)
+ * Loader : APatch / KernelPatch (KPM ABI)
  */
 
 #include <compiler.h>
@@ -36,14 +29,13 @@
 
 /* ======================= METADATA ======================= */
 KPM_NAME("aimbot_head_kpm");
-KPM_VERSION("1.4.0");
+KPM_VERSION("1.5.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
 KPM_DESCRIPTION("Free Fire V7A AoB scan + neck offset patch (crash-safe)");
 
 /* ======================= CONFIG ======================= */
-/* PC-style "normal" code: offsets are added to the pattern base. */
-#define OFFSET_USE_PLUS             1   /* 1 = base + off, 0 = base - off */
+#define OFFSET_USE_PLUS             1
 
 #define CFG_WATCH_INTERVAL_MS       1000U
 #define CFG_PATCH_DELAY_MS          15000U
@@ -61,11 +53,10 @@ KPM_DESCRIPTION("Free Fire V7A AoB scan + neck offset patch (crash-safe)");
 
 #define READ_OFFSET                 0xBCU
 #define WRITE_OFFSET                0xB8U
-#define MAX_MATCHES                 8U          /* keep small: avoid false positives */
+#define MAX_MATCHES                 8U
 #define USER_32BIT_ADDR_LIMIT       0x00000000FFFFF000ULL
 
 /* ======================= V7A PATTERN ======================= */
-/* Same as user-supplied normal code (with ?? wildcards). */
 static const char V7A_PATTERN[] =
     "FF FF FF FF 00 00 00 00 00 00 00 00 00 00 00 00 "
     "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
@@ -211,11 +202,10 @@ static u64 apply_offset(u64 base, u32 off)
 /* ======================= OFFSET VALIDATION ======================= */
 static int offsets_valid(void)
 {
-    const struct task_struct_offset *o = &task_struct_offset;
     if (!g_init_task) return 0;
-    if (o->tasks_offset < 0) return 0;
-    if (o->tgid_offset < 0) return 0;
-    if (o->pid_offset < 0) return 0;
+    if (task_struct_offset.tasks_offset < 0) return 0;
+    if (task_struct_offset.tgid_offset < 0) return 0;
+    if (task_struct_offset.pid_offset < 0) return 0;
     return 1;
 }
 
@@ -223,10 +213,12 @@ static void log_offsets_once(void)
 {
     if (g_offsets_logged) return;
     g_offsets_logged = 1;
-    const struct task_struct_offset *o = &task_struct_offset;
     pr_info("[aimbot_kpm] offsets: tasks=%d comm=%d tgid=%d pid=%d mm=%d\n",
-            (int)o->tasks_offset, (int)o->comm_offset,
-            (int)o->tgid_offset, (int)o->pid_offset, (int)o->mm_offset);
+            (int)task_struct_offset.tasks_offset,
+            (int)task_struct_offset.comm_offset,
+            (int)task_struct_offset.tgid_offset,
+            (int)task_struct_offset.pid_offset,
+            (int)task_struct_offset.mm_offset);
 }
 
 /* ======================= GAME DETECTION ======================= */
@@ -238,24 +230,31 @@ static int verify_game_package(int tgid)
     return k_strcontains(cmd, GAME_PKG_HINT, (int)sizeof(cmd));
 }
 
+/* NOTE: use unsigned long for pointer arithmetic offsets (no intptr_t) */
 static int find_game_tgid(void)
 {
     struct task_struct *p = g_init_task;
     int steps = 0;
     int checked = 0;
-    const struct task_struct_offset *o = &task_struct_offset;
+    unsigned long tasks_off;
+    unsigned long tgid_off;
+    unsigned long pid_off;
 
     if (!offsets_valid()) return 0;
 
+    tasks_off = (unsigned long)(long)task_struct_offset.tasks_offset;
+    tgid_off  = (unsigned long)(long)task_struct_offset.tgid_offset;
+    pid_off   = (unsigned long)(long)task_struct_offset.pid_offset;
+
     do {
-        struct list_head *head = (struct list_head *)((uintptr_t)p + (intptr_t)o->tasks_offset);
-        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - (intptr_t)o->tasks_offset);
+        struct list_head *head = (struct list_head *)((unsigned long)(uintptr_t)p + tasks_off);
+        struct task_struct *next = (struct task_struct *)((unsigned long)(uintptr_t)head->next - tasks_off);
         if (!next || is_bad_address(next)) return 0;
         p = next;
         if (++steps > 8192) return 0;
 
-        int tgid = *(int *)((uintptr_t)p + (intptr_t)o->tgid_offset);
-        int pid  = *(int *)((uintptr_t)p + (intptr_t)o->pid_offset);
+        int tgid = *(int *)((unsigned long)(uintptr_t)p + tgid_off);
+        int pid  = *(int *)((unsigned long)(uintptr_t)p + pid_off);
         if (tgid != pid || tgid <= 1) continue;
 
         checked++;
@@ -274,18 +273,22 @@ static struct task_struct *find_task_by_tgid(int tgid)
 {
     struct task_struct *p = g_init_task;
     int steps = 0;
-    const struct task_struct_offset *o = &task_struct_offset;
+    unsigned long tasks_off;
+    unsigned long tgid_off;
 
     if (!offsets_valid()) return NULL;
 
+    tasks_off = (unsigned long)(long)task_struct_offset.tasks_offset;
+    tgid_off  = (unsigned long)(long)task_struct_offset.tgid_offset;
+
     do {
-        struct list_head *head = (struct list_head *)((uintptr_t)p + (intptr_t)o->tasks_offset);
-        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - (intptr_t)o->tasks_offset);
+        struct list_head *head = (struct list_head *)((unsigned long)(uintptr_t)p + tasks_off);
+        struct task_struct *next = (struct task_struct *)((unsigned long)(uintptr_t)head->next - tasks_off);
         if (!next || is_bad_address(next)) return NULL;
         p = next;
         if (++steps > 8192) return NULL;
 
-        int p_tgid = *(int *)((uintptr_t)p + (intptr_t)o->tgid_offset);
+        int p_tgid = *(int *)((unsigned long)(uintptr_t)p + tgid_off);
         if (p_tgid == tgid) return p;
     } while (p != g_init_task);
     return NULL;
@@ -301,14 +304,14 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
         if (!*p) break;
         if (p[0] == '?' && p[1] == '?') {
             bytes[n] = 0;
-            mask[n] = 0;          /* wildcard */
+            mask[n] = 0;
             p += 2;
         } else {
             int hi = hexval(p[0]);
             int lo = hexval(p[1]);
             if (hi < 0 || lo < 0) break;
             bytes[n] = (u8)((hi << 4) | lo);
-            mask[n] = 0xFF;       /* must match */
+            mask[n] = 0xFF;
             p += 2;
         }
         n++;
@@ -321,14 +324,8 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 {
     u8 pat[256], mask[256];
     int plen = parse_aob(pattern, pat, mask, sizeof(pat));
-    if (plen <= 0) {
-        pr_warn("[aimbot_kpm] aob: parse failed\n");
-        g_last_err = -EINVAL;
-        return 0;
-    }
-    pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
-
-    int tgid = *(int *)((uintptr_t)tsk + (intptr_t)task_struct_offset.tgid_offset);
+    unsigned long tgid_off;
+    int tgid;
     loff_t pos = 0;
 
     static char s_maps_chunk[CFG_MAPS_CHUNK + 1U];
@@ -345,6 +342,16 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
     u64 first_found = 0;
     int regions_scanned = 0;
     u64 total_bytes = 0;
+
+    if (plen <= 0) {
+        pr_warn("[aimbot_kpm] aob: parse failed\n");
+        g_last_err = -EINVAL;
+        return 0;
+    }
+    pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
+
+    tgid_off = (unsigned long)(long)task_struct_offset.tgid_offset;
+    tgid = *(int *)((unsigned long)(uintptr_t)tsk + tgid_off);
 
     for (;;) {
         int n = read_proc_chunk(tgid, "maps", &pos, maps_chunk, CFG_MAPS_CHUNK);
@@ -458,30 +465,35 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 static int do_v7a_patch(void)
 {
     int tgid = g_game_tgid;
+    struct task_struct *tsk;
+    u64 results[MAX_MATCHES];
+    int nresults = 0;
+    int patched = 0;
+
     if (tgid <= 0) {
         pr_info("[aimbot_kpm] patch: no game tgid\n");
         return 0;
     }
-    struct task_struct *tsk = find_task_by_tgid(tgid);
+    tsk = find_task_by_tgid(tgid);
     if (!tsk) {
         pr_warn("[aimbot_kpm] patch: task not found for tgid=%d\n", tgid);
         g_last_err = -ESRCH;
         return 0;
     }
 
-    u64 results[MAX_MATCHES];
-    int nresults = 0;
     aob_scan_streamed(tsk, V7A_PATTERN, (int)MAX_MATCHES, results, &nresults);
     if (nresults == 0) {
         pr_info("[aimbot_kpm] patch: no match, will retry\n");
         return 0;
     }
 
-    int patched = 0;
     for (int i = 0; i < nresults; i++) {
         u64 addr = results[i];
         u64 read_addr  = apply_offset(addr, READ_OFFSET);
         u64 write_addr = apply_offset(addr, WRITE_OFFSET);
+        int value = 0;
+        int write_val;
+        int verify = 0;
 
         if (!read_addr || !write_addr) {
             pr_warn("[aimbot_kpm] patch[%d]: bad offset addr\n", i);
@@ -492,14 +504,13 @@ static int do_v7a_patch(void)
             continue;
         }
 
-        int value = 0;
         if (vm_rw(tsk, (unsigned long)read_addr, &value, 4, 0) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: read 0x%llx failed\n", i, read_addr);
             g_last_err = -EIO;
             continue;
         }
 
-        int write_val = value;   /* PC-style: copy value read at 0xBC to 0xB8 */
+        write_val = value;
 
         if (vm_rw(tsk, (unsigned long)write_addr, &write_val, 4, 1) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: write 0x%llx failed\n", i, write_addr);
@@ -507,7 +518,6 @@ static int do_v7a_patch(void)
             continue;
         }
 
-        int verify = 0;
         if (vm_rw(tsk, (unsigned long)write_addr, &verify, 4, 0) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: verify read failed\n", i);
             continue;
@@ -529,10 +539,10 @@ static int do_v7a_patch(void)
 /* ======================= WATCHDOG ======================= */
 static int game_watchdog(void *data)
 {
-    (void)data;
     int last_tgid = 0;
     int detected_ticks = 0;
     int rescan_ticks = 0;
+    (void)data;
 
     while (!g_stop && !(f_kthread_should_stop && f_kthread_should_stop())) {
         int tgid = find_game_tgid();
@@ -578,16 +588,19 @@ static int game_watchdog(void *data)
 /* ======================= CTL0 ======================= */
 static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 {
+    char buf[256];
+    int n;
+    int copy;
+
     (void)args;
     if (!out_msg || outlen <= 0) return 0;
 
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf),
+    n = snprintf(buf, sizeof(buf),
         "state=%s tgid=%d scans=%u matches=%u patched=%u last_err=%d plus=%d",
         g_patch_done ? "patched" : (g_game_tgid ? "ready" : "idle"),
         g_game_tgid, g_scans, g_matches, g_patched, g_last_err, OFFSET_USE_PLUS);
 
-    int copy = n;
+    copy = n;
     if (copy > (int)sizeof(buf) - 1) copy = (int)sizeof(buf) - 1;
     if (copy > outlen) copy = outlen;
 
@@ -603,7 +616,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     (void)reserved;
 
     g_offsets_logged = 0;
-    pr_info("[aimbot_kpm] init (v1.4.0 normal-plus)\n");
+    pr_info("[aimbot_kpm] init (v1.5.0 normal-plus)\n");
 
     g_init_task = (struct task_struct *)resolve_sym("init_task");
     if (!g_init_task) g_init_task = (struct task_struct *)resolve_sym("__init_task");
