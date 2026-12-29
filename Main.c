@@ -1,11 +1,17 @@
 /*
- * main.c - APatch / KernelPatch KPM for Garena Free Fire V7A
- *          Refactored, crash-safe full-memory AoB scan + memory patch.
+ * Main.c - APatch / KernelPatch KPM (Garena Free Fire V7A)
+ *          Crash-safe full-memory AoB scan + neck offset patch.
  *
  * Environment:
  *   Kernel : Linux 4.9.337-MiThorium aarch64 (PREEMPT)
- *   Target : com.dts.freefireth (32-bit arm libil2cpp.so on 64-bit kernel)
+ *   Target : com.dts.freefireth (32-bit ARMv7a libil2cpp.so)
  *   Loader : APatch / KernelPatch (KPM ABI)
+ *
+ * PC-equivalent logic:
+ *   Pattern base = AOB match address
+ *   Read  addr   = base + 0xBC   (4-byte value)
+ *   Write addr   = base + 0xB8   (copy value read from 0xBC)
+ *   Verify write afterwards.
  */
 
 #include <compiler.h>
@@ -30,16 +36,19 @@
 
 /* ======================= METADATA ======================= */
 KPM_NAME("aimbot_head_kpm");
-KPM_VERSION("1.1.0");
+KPM_VERSION("1.4.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
-KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch (crash-safe) APatch KPM");
+KPM_DESCRIPTION("Free Fire V7A AoB scan + neck offset patch (crash-safe)");
 
 /* ======================= CONFIG ======================= */
+/* PC-style "normal" code: offsets are added to the pattern base. */
+#define OFFSET_USE_PLUS             1   /* 1 = base + off, 0 = base - off */
+
 #define CFG_WATCH_INTERVAL_MS       1000U
 #define CFG_PATCH_DELAY_MS          15000U
 #define CFG_RESCAN_INTERVAL_MS      5000U
-#define CFG_MAX_REGION_SIZE         (128UL * 1024 * 1024)
+#define CFG_MAX_REGION_SIZE         (128UL * 1024UL * 1024UL)
 #define CFG_MAPS_CHUNK              4096UL
 #define CFG_AOB_CHUNK               (16 * 1024)
 #define CFG_CMD_LINE_MAX            1024
@@ -50,12 +59,13 @@ KPM_DESCRIPTION("Free Fire V7A full-memory AoB scan + memory patch (crash-safe) 
 #define KP_FOLL_FORCE               0x10U
 #define KP_FOLL_WRITE               0x01U
 
-#define READ_OFFSET                 0xBC
-#define WRITE_OFFSET                0xB8
-#define MAX_MATCHES                 32
+#define READ_OFFSET                 0xBCU
+#define WRITE_OFFSET                0xB8U
+#define MAX_MATCHES                 8U          /* keep small: avoid false positives */
 #define USER_32BIT_ADDR_LIMIT       0x00000000FFFFF000ULL
 
 /* ======================= V7A PATTERN ======================= */
+/* Same as user-supplied normal code (with ?? wildcards). */
 static const char V7A_PATTERN[] =
     "FF FF FF FF 00 00 00 00 00 00 00 00 00 00 00 00 "
     "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
@@ -175,7 +185,7 @@ static int read_proc_all(int tgid, const char *suffix, char *buf, int bufsz)
     snprintf(path, sizeof(path), "/proc/%d/%s", tgid, suffix);
     fp = f_filp_open(path, O_RDONLY, 0);
     if (IS_ERR(fp)) return -1;
-    n = (int)f_kernel_read(fp, buf, bufsz - 1, &pos);
+    n = (int)f_kernel_read(fp, buf, (unsigned long)(bufsz - 1), &pos);
     f_filp_close(fp, 0);
     if (n < 0) return -1;
     buf[n] = '\0';
@@ -186,6 +196,16 @@ static int vm_rw(struct task_struct *tsk, unsigned long addr, void *buf, int len
 {
     unsigned int flags = KP_FOLL_FORCE | (write ? KP_FOLL_WRITE : 0U);
     return f_access_process_vm(tsk, addr, buf, len, flags);
+}
+
+static u64 apply_offset(u64 base, u32 off)
+{
+#if OFFSET_USE_PLUS
+    return base + (u64)off;
+#else
+    if (base < (u64)off) return 0;
+    return base - (u64)off;
+#endif
 }
 
 /* ======================= OFFSET VALIDATION ======================= */
@@ -228,14 +248,14 @@ static int find_game_tgid(void)
     if (!offsets_valid()) return 0;
 
     do {
-        struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
-        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
+        struct list_head *head = (struct list_head *)((uintptr_t)p + (intptr_t)o->tasks_offset);
+        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - (intptr_t)o->tasks_offset);
         if (!next || is_bad_address(next)) return 0;
         p = next;
         if (++steps > 8192) return 0;
 
-        int tgid = *(int *)((uintptr_t)p + o->tgid_offset);
-        int pid  = *(int *)((uintptr_t)p + o->pid_offset);
+        int tgid = *(int *)((uintptr_t)p + (intptr_t)o->tgid_offset);
+        int pid  = *(int *)((uintptr_t)p + (intptr_t)o->pid_offset);
         if (tgid != pid || tgid <= 1) continue;
 
         checked++;
@@ -259,13 +279,13 @@ static struct task_struct *find_task_by_tgid(int tgid)
     if (!offsets_valid()) return NULL;
 
     do {
-        struct list_head *head = (struct list_head *)((uintptr_t)p + o->tasks_offset);
-        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - o->tasks_offset);
+        struct list_head *head = (struct list_head *)((uintptr_t)p + (intptr_t)o->tasks_offset);
+        struct task_struct *next = (struct task_struct *)((uintptr_t)head->next - (intptr_t)o->tasks_offset);
         if (!next || is_bad_address(next)) return NULL;
         p = next;
         if (++steps > 8192) return NULL;
 
-        int p_tgid = *(int *)((uintptr_t)p + o->tgid_offset);
+        int p_tgid = *(int *)((uintptr_t)p + (intptr_t)o->tgid_offset);
         if (p_tgid == tgid) return p;
     } while (p != g_init_task);
     return NULL;
@@ -281,14 +301,14 @@ static int parse_aob(const char *pat, u8 *bytes, u8 *mask, int maxlen)
         if (!*p) break;
         if (p[0] == '?' && p[1] == '?') {
             bytes[n] = 0;
-            mask[n] = 0;
+            mask[n] = 0;          /* wildcard */
             p += 2;
         } else {
             int hi = hexval(p[0]);
             int lo = hexval(p[1]);
             if (hi < 0 || lo < 0) break;
             bytes[n] = (u8)((hi << 4) | lo);
-            mask[n] = 0xFF;
+            mask[n] = 0xFF;       /* must match */
             p += 2;
         }
         n++;
@@ -308,13 +328,13 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
     }
     pr_info("[aimbot_kpm] aob: pattern length = %d\n", plen);
 
-    int tgid = *(int *)((uintptr_t)tsk + task_struct_offset.tgid_offset);
+    int tgid = *(int *)((uintptr_t)tsk + (intptr_t)task_struct_offset.tgid_offset);
     loff_t pos = 0;
 
-    static char s_maps_chunk[CFG_MAPS_CHUNK + 1];
+    static char s_maps_chunk[CFG_MAPS_CHUNK + 1U];
     static u8   s_scan_buf[CFG_AOB_CHUNK + 1];
-    static char s_combined[2 * CFG_MAPS_CHUNK + 1];
-    static char s_partial[CFG_MAPS_CHUNK + 1];
+    static char s_combined[2U * CFG_MAPS_CHUNK + 1U];
+    static char s_partial[CFG_MAPS_CHUNK + 1U];
 
     char *maps_chunk = s_maps_chunk;
     u8 *scan_buf = s_scan_buf;
@@ -335,7 +355,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
         int work_len = n;
 
         if (partial_len > 0) {
-            if (total > (int)sizeof(s_combined) - 1) total = sizeof(s_combined) - 1;
+            if (total > (int)sizeof(s_combined) - 1) total = (int)sizeof(s_combined) - 1;
             int copy_prev = partial_len;
             if (copy_prev > total) copy_prev = total;
             for (int i = 0; i < copy_prev; i++) s_combined[i] = partial[i];
@@ -358,7 +378,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
             while (nl < end && *nl != '\n') nl++;
             if (nl >= end) {
                 int remain = (int)(end - cur);
-                if (remain > (int)sizeof(s_partial) - 1) remain = sizeof(s_partial) - 1;
+                if (remain > (int)sizeof(s_partial) - 1) remain = (int)sizeof(s_partial) - 1;
                 for (int i = 0; i < remain; i++) partial[i] = cur[i];
                 partial_len = remain;
                 saw_newline = 0;
@@ -389,11 +409,11 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 
                     u64 off = start;
                     while (off < end_addr && found_count < max_results) {
-                        int chunk = (end_addr - off > CFG_AOB_CHUNK)
+                        int chunk = (end_addr - off > (u64)CFG_AOB_CHUNK)
                                     ? CFG_AOB_CHUNK : (int)(end_addr - off);
-                        int got = vm_rw(tsk, off, scan_buf, chunk, 0);
+                        int got = vm_rw(tsk, (unsigned long)off, scan_buf, chunk, 0);
                         if (got != chunk) {
-                            off += chunk;
+                            off += (u64)chunk;
                             continue;
                         }
                         for (int i = 0; i + plen <= chunk; i++) {
@@ -405,7 +425,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
                                 }
                             }
                             if (match) {
-                                u64 match_addr = off + i;
+                                u64 match_addr = off + (u64)i;
                                 if (found_count < max_results) {
                                     results[found_count++] = match_addr;
                                     if (found_count == 1) first_found = match_addr;
@@ -413,7 +433,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
                                 i += plen - 1;
                             }
                         }
-                        off += chunk;
+                        off += (u64)chunk;
                     }
                 }
             }
@@ -426,7 +446,7 @@ static u64 aob_scan_streamed(struct task_struct *tsk, const char *pattern,
 
     *nresults = found_count;
     g_scans++;
-    g_matches += found_count;
+    g_matches += (unsigned int)found_count;
     pr_info("[aimbot_kpm] aob: scanned %d regions (%llu MB), %d match(es)\n",
             regions_scanned, (u64)(total_bytes >> 20), found_count);
     if (found_count > 0)
@@ -451,7 +471,7 @@ static int do_v7a_patch(void)
 
     u64 results[MAX_MATCHES];
     int nresults = 0;
-    aob_scan_streamed(tsk, V7A_PATTERN, MAX_MATCHES, results, &nresults);
+    aob_scan_streamed(tsk, V7A_PATTERN, (int)MAX_MATCHES, results, &nresults);
     if (nresults == 0) {
         pr_info("[aimbot_kpm] patch: no match, will retry\n");
         return 0;
@@ -460,41 +480,48 @@ static int do_v7a_patch(void)
     int patched = 0;
     for (int i = 0; i < nresults; i++) {
         u64 addr = results[i];
+        u64 read_addr  = apply_offset(addr, READ_OFFSET);
+        u64 write_addr = apply_offset(addr, WRITE_OFFSET);
 
-        if (addr < (u64)READ_OFFSET || addr < (u64)WRITE_OFFSET) {
-            pr_warn("[aimbot_kpm] patch[%d]: addr=0x%llx too small\n", i, addr);
+        if (!read_addr || !write_addr) {
+            pr_warn("[aimbot_kpm] patch[%d]: bad offset addr\n", i);
+            continue;
+        }
+        if (write_addr >= USER_32BIT_ADDR_LIMIT) {
+            pr_warn("[aimbot_kpm] patch[%d]: write addr out of 32-bit range\n", i);
             continue;
         }
 
         int value = 0;
-        if (vm_rw(tsk, addr - READ_OFFSET, &value, 4, 0) != 4) {
-            pr_warn("[aimbot_kpm] patch[%d]: read 0x%llx failed\n",
-                    i, (u64)(addr - READ_OFFSET));
+        if (vm_rw(tsk, (unsigned long)read_addr, &value, 4, 0) != 4) {
+            pr_warn("[aimbot_kpm] patch[%d]: read 0x%llx failed\n", i, read_addr);
             g_last_err = -EIO;
             continue;
         }
-        int value2 = value;
-        if (vm_rw(tsk, addr - WRITE_OFFSET, &value2, 4, 1) != 4) {
-            pr_warn("[aimbot_kpm] patch[%d]: write 0x%llx failed\n",
-                    i, (u64)(addr - WRITE_OFFSET));
+
+        int write_val = value;   /* PC-style: copy value read at 0xBC to 0xB8 */
+
+        if (vm_rw(tsk, (unsigned long)write_addr, &write_val, 4, 1) != 4) {
+            pr_warn("[aimbot_kpm] patch[%d]: write 0x%llx failed\n", i, write_addr);
             g_last_err = -EIO;
             continue;
         }
+
         int verify = 0;
-        if (vm_rw(tsk, addr - WRITE_OFFSET, &verify, 4, 0) != 4) {
+        if (vm_rw(tsk, (unsigned long)write_addr, &verify, 4, 0) != 4) {
             pr_warn("[aimbot_kpm] patch[%d]: verify read failed\n", i);
             continue;
         }
-        if (verify == value) {
-            pr_info("[aimbot_kpm] patch[%d]: OK addr=0x%llx value=0x%x\n",
-                    i, addr, value);
+        if (verify == write_val) {
+            pr_info("[aimbot_kpm] patch[%d]: OK base=0x%llx val=0x%x\n",
+                    i, addr, (unsigned int)write_val);
             patched++;
         } else {
             pr_warn("[aimbot_kpm] patch[%d]: verify mismatch (want 0x%x got 0x%x)\n",
-                    i, value, verify);
+                    i, (unsigned int)write_val, (unsigned int)verify);
         }
     }
-    g_patched += patched;
+    g_patched += (unsigned int)patched;
     pr_info("[aimbot_kpm] patch: %d/%d patched\n", patched, nresults);
     return (patched > 0);
 }
@@ -534,7 +561,7 @@ static int game_watchdog(void *data)
             if ((unsigned long)detected_ticks * CFG_WATCH_INTERVAL_MS >= CFG_PATCH_DELAY_MS) {
                 rescan_ticks++;
                 if (rescan_ticks == 1 ||
-                    (rescan_ticks % (CFG_RESCAN_INTERVAL_MS / CFG_WATCH_INTERVAL_MS)) == 0) {
+                    (unsigned int)rescan_ticks % (CFG_RESCAN_INTERVAL_MS / CFG_WATCH_INTERVAL_MS) == 0U) {
                     pr_info("[aimbot_kpm] scan attempt #%d\n", rescan_ticks);
                     if (do_v7a_patch()) {
                         g_patch_done = 1;
@@ -556,9 +583,9 @@ static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 
     char buf[256];
     int n = snprintf(buf, sizeof(buf),
-        "state=%s tgid=%d scans=%u matches=%u patched=%u last_err=%d",
+        "state=%s tgid=%d scans=%u matches=%u patched=%u last_err=%d plus=%d",
         g_patch_done ? "patched" : (g_game_tgid ? "ready" : "idle"),
-        g_game_tgid, g_scans, g_matches, g_patched, g_last_err);
+        g_game_tgid, g_scans, g_matches, g_patched, g_last_err, OFFSET_USE_PLUS);
 
     int copy = n;
     if (copy > (int)sizeof(buf) - 1) copy = (int)sizeof(buf) - 1;
@@ -576,7 +603,7 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     (void)reserved;
 
     g_offsets_logged = 0;
-    pr_info("[aimbot_kpm] init\n");
+    pr_info("[aimbot_kpm] init (v1.4.0 normal-plus)\n");
 
     g_init_task = (struct task_struct *)resolve_sym("init_task");
     if (!g_init_task) g_init_task = (struct task_struct *)resolve_sym("__init_task");
