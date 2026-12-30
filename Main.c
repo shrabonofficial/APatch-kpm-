@@ -1,14 +1,10 @@
 /*
- * Main.c — APatch / KernelPatch KPM (Gboard Free Fire V7A)
- *          New AImbot Method (Pushpa GG) + auto-launch of /data/local/tmp/aimbot_mobile
- *
- * Logic:
- *   - Watch for com.dts.freefireth
- *   - On detect: start /data/local/tmp/aimbot_mobile via call_usermodehelper
- *   - On game close: leave helper to stop itself (daemon loop in helper)
- *   - Also provides ctl0 status
+ * Main.c — APatch / KernelPatch KPM v2.1.0
+ *          Launcher: watches com.dts.freefireth and starts
+ *          /data/local/tmp/aimbot_mobile via call_usermodehelper.
  *
  * Kernel : Linux 4.9.337-MiThorium aarch64
+ * Loader : APatch / KernelPatch 0.14.0 (official KPM ABI)
  * Target : com.dts.freefireth (ARMv7a 32-bit)
  */
 
@@ -33,19 +29,19 @@
 #include <uapi/asm-generic/errno.h>
 
 /* ======================= METADATA ======================= */
-KPM_NAME("aimbot_launcher_kpm");
-KPM_VERSION("2.0.0");
+KPM_NAME("aimbot_launcher");
+KPM_VERSION("2.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("shrabonofficial");
-KPM_DESCRIPTION("Free Fire V7A launcher KPM: auto-start /data/local/tmp/aimbot_mobile");
+KPM_DESCRIPTION("launcher");
 
 /* ======================= CONFIG ======================= */
 #define GAME_PKG_HINT               "com.dts.freefireth"
 #define HELPER_PATH                 "/data/local/tmp/aimbot_mobile"
 
 #define CFG_WATCH_INTERVAL_MS       1000U
-#define CFG_CMD_LINE_MAX            1024
-#define CFG_PATH_MAX                64
+#define CFG_CMD_LINE_MAX            512
+#define CFG_PATH_MAX                96
 
 /* ======================= KERNEL SYMBOLS ======================= */
 static struct task_struct *g_init_task;
@@ -57,7 +53,8 @@ static void (*f_msleep)(unsigned int);
 static struct file *(*f_filp_open)(const char *, int, int);
 static int (*f_kernel_read)(struct file *, void *, unsigned long, loff_t *);
 static int (*f_filp_close)(struct file *, void *);
-static int (*f_call_usermodehelper)(const char *path, char **argv, char **envp, int wait);
+
+typedef int (*umh_t)(const char *path, char **argv, char **envp, int wait);
 
 #define SYM_RESOLVE(ptr, name) do { \
     (ptr) = (typeof(ptr))resolve_sym(name); \
@@ -88,12 +85,14 @@ static unsigned long resolve_sym(const char *name)
 {
     unsigned long a = kallsyms_lookup_name(name);
     if (a) return a;
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s.cfi_jt", name);
-    a = kallsyms_lookup_name(buf);
-    if (a) return a;
-    snprintf(buf, sizeof(buf), "__arm64_%s", name);
-    return kallsyms_lookup_name(buf);
+    {
+        char buf[128];
+        kf_snprintf(buf, sizeof(buf), "%s.cfi_jt", name);
+        a = kallsyms_lookup_name(buf);
+        if (a) return a;
+        kf_snprintf(buf, sizeof(buf), "__arm64_%s", name);
+        return kallsyms_lookup_name(buf);
+    }
 }
 
 static int read_proc_all(int tgid, const char *suffix, char *buf, int bufsz)
@@ -105,7 +104,7 @@ static int read_proc_all(int tgid, const char *suffix, char *buf, int bufsz)
 
     if (!f_filp_open || !f_kernel_read || !f_filp_close) return -1;
 
-    snprintf(path, sizeof(path), "/proc/%d/%s", tgid, suffix);
+    kf_snprintf(path, sizeof(path), "/proc/%d/%s", tgid, suffix);
     fp = f_filp_open(path, O_RDONLY, 0);
     if (IS_ERR(fp)) return -1;
     n = (int)f_kernel_read(fp, buf, (unsigned long)(bufsz - 1), &pos);
@@ -128,28 +127,32 @@ static int find_game_tgid(void)
 {
     struct task_struct *p = g_init_task;
     int steps = 0;
-    unsigned long tasks_off = (unsigned long)(long)task_struct_offset.tasks_offset;
-    unsigned long tgid_off  = (unsigned long)(long)task_struct_offset.tgid_offset;
-    unsigned long pid_off   = (unsigned long)(long)task_struct_offset.pid_offset;
+    unsigned long tasks_off, tgid_off, pid_off;
 
     if (!g_init_task) return 0;
     if (task_struct_offset.tasks_offset < 0) return 0;
-    if (task_struct_offset.tgid_offset < 0) return 0;
-    if (task_struct_offset.pid_offset < 0) return 0;
+    if (task_struct_offset.tgid_offset < 0)  return 0;
+    if (task_struct_offset.pid_offset < 0)   return 0;
+
+    tasks_off = (unsigned long)(long)task_struct_offset.tasks_offset;
+    tgid_off  = (unsigned long)(long)task_struct_offset.tgid_offset;
+    pid_off   = (unsigned long)(long)task_struct_offset.pid_offset;
 
     do {
-        struct list_head *head = (struct list_head *)((unsigned long)(uintptr_t)p + tasks_off);
-        struct task_struct *next = (struct task_struct *)((unsigned long)(uintptr_t)head->next - tasks_off);
+        struct list_head *head =
+            (struct list_head *)((unsigned long)(uintptr_t)p + tasks_off);
+        struct task_struct *next =
+            (struct task_struct *)((unsigned long)(uintptr_t)head->next - tasks_off);
+
         if (!next || is_bad_address(next)) return 0;
         p = next;
         if (++steps > 8192) return 0;
 
-        int tgid = *(int *)((unsigned long)(uintptr_t)p + tgid_off);
-        int pid  = *(int *)((unsigned long)(uintptr_t)p + pid_off);
-        if (tgid != pid || tgid <= 1) continue;
-
-        if (verify_game_package(tgid)) {
-            return tgid;
+        {
+            int tgid = *(int *)((unsigned long)(uintptr_t)p + tgid_off);
+            int pid  = *(int *)((unsigned long)(uintptr_t)p + pid_off);
+            if (tgid != pid || tgid <= 1) continue;
+            if (verify_game_package(tgid)) return tgid;
         }
     } while (p != g_init_task);
 
@@ -159,24 +162,27 @@ static int find_game_tgid(void)
 /* ======================= LAUNCH HELPER ======================= */
 static void start_helper(void)
 {
-    static char *argv[] = { HELPER_PATH, NULL };
-    static char *envp[] = {
-        "HOME=/",
-        "PATH=/sbin:/system/bin:/system/xbin:/data/local/tmp",
-        "ANDROID_ROOT=/system",
-        "ANDROID_DATA=/data",
-        NULL
-    };
+    static char path[] = HELPER_PATH;
+    static char arg0[] = HELPER_PATH;
+    static char *argv[] = { arg0, NULL };
+    static char env0[] = "HOME=/";
+    static char env1[] = "PATH=/sbin:/system/bin:/system/xbin:/data/local/tmp";
+    static char *envp[] = { env0, env1, NULL };
+
+    umh_t umh;
     int ret;
 
-    if (!f_call_usermodehelper) {
-        pr_warn("[aimbot_kpm] call_usermodehelper not resolved\n");
-        return;
-    }
     if (g_helper_started) return;
 
-    ret = f_call_usermodehelper(argv[0], argv, envp, 0 /* UMH_NO_WAIT */);
-    pr_info("[aimbot_kpm] call_usermodehelper ret=%d\n", ret);
+    umh = (umh_t)kallsyms_lookup_name("call_usermodehelper");
+    if (!umh) {
+        pr_warn("[aimbot_kpm] call_usermodehelper not found\n");
+        return;
+    }
+
+    /* wait = 0 (UMH_NO_WAIT) */
+    ret = umh(path, argv, envp, 0);
+    pr_info("[aimbot_kpm] umh ret=%d\n", ret);
     if (ret == 0)
         g_helper_started = 1;
 }
@@ -201,7 +207,6 @@ static int game_watchdog(void *data)
             pr_info("[aimbot_kpm] game closed (pid=%d)\n", last_tgid);
             last_tgid = 0;
             g_game_tgid = 0;
-            /* helper will exit by itself (daemon loop) */
             g_helper_started = 0;
         }
 
@@ -213,13 +218,13 @@ static int game_watchdog(void *data)
 /* ======================= CTL0 ======================= */
 static long aimbot_ctl0(const char *args, char *__user out_msg, int outlen)
 {
-    char buf[256];
+    char buf[192];
     int n, copy;
 
     (void)args;
     if (!out_msg || outlen <= 0) return 0;
 
-    n = snprintf(buf, sizeof(buf),
+    n = kf_snprintf(buf, sizeof(buf),
         "state=%s tgid=%d helper=%d",
         g_game_tgid ? "running" : "idle",
         g_game_tgid, g_helper_started);
@@ -239,10 +244,11 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     (void)event;
     (void)reserved;
 
-    pr_info("[aimbot_kpm] init (v2.0.0 launcher)\n");
+    pr_info("[aimbot_kpm] init (v2.1.0 launcher)\n");
 
     g_init_task = (struct task_struct *)resolve_sym("init_task");
     if (!g_init_task) g_init_task = (struct task_struct *)resolve_sym("__init_task");
+
     SYM_RESOLVE(f_kthread_create_on_node, "kthread_create_on_node");
     SYM_RESOLVE(f_wake_up_process, "wake_up_process");
     SYM_RESOLVE(f_kthread_stop, "kthread_stop");
@@ -251,22 +257,12 @@ static long aimbot_init(const char *args, const char *event, void *__user reserv
     SYM_RESOLVE(f_filp_open, "filp_open");
     SYM_RESOLVE(f_kernel_read, "kernel_read");
     SYM_RESOLVE(f_filp_close, "filp_close");
-    SYM_RESOLVE(f_call_usermodehelper, "call_usermodehelper");
 
     if (!g_init_task ||
-        !f_kthread_create_on_node || !f_wake_up_process || !f_kthread_stop ||
-        !f_msleep || !f_filp_open || !f_kernel_read || !f_filp_close) {
+        !f_kthread_create_on_node || !f_wake_up_process ||
+        !f_kthread_stop || !f_msleep ||
+        !f_filp_open || !f_kernel_read || !f_filp_close) {
         pr_err("[aimbot_kpm] required symbols missing\n");
-        return -EINVAL;
-    }
-    if (!f_call_usermodehelper) {
-        pr_warn("[aimbot_kpm] call_usermodehelper unavailable; helper will not start\n");
-    }
-
-    if (task_struct_offset.tasks_offset < 0 ||
-        task_struct_offset.tgid_offset < 0 ||
-        task_struct_offset.pid_offset < 0) {
-        pr_err("[aimbot_kpm] task_struct_offset invalid\n");
         return -EINVAL;
     }
 
